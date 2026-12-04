@@ -40,7 +40,7 @@ class WakeWordService : Service() {
             if (detector == null) {
                 detector = OpenWakeWord.Builder(this)
                     .setModel(OpenWakeWord.BuiltInModel.HEY_MYCROFT)
-                    .setThreshold(0.5f)
+                    .setThreshold(0.2f)
                     .build()
 
                 detector?.start { score ->
