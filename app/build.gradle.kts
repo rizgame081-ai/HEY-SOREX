@@ -14,7 +14,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.sorex.assistant"
+        applicationId = "com.sorex.assistant.test"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
