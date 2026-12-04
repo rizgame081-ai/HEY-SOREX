@@ -1,6 +1,17 @@
 package com.sorex.assistant
 
 import android.os.Bundle
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalContext
+
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -32,6 +43,27 @@ private val Purple = Color(0xFF8755FF)
 
 @Composable
 fun SorexApp() {
+    val context = LocalContext.current
+    val listening = remember { mutableStateOf(false) }
+
+    val startListening: () -> Unit = {
+        val intent = Intent(context, WakeWordService::class.java).apply {
+            action = WakeWordService.ACTION_START
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
+        listening.value = true
+    }
+
+    val microphonePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startListening()
+    }
+
     MaterialTheme {
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -112,7 +144,52 @@ fun SorexApp() {
                     letterSpacing = 2.sp
                 )
 
-                Spacer(Modifier.height(30.dp))
+                Spacer(Modifier.height(16.dp))
+
+                Text(
+                    if (listening.value) "LISTENING FOR HEY MYCROFT"
+                    else "WAKE WORD LISTENER OFF",
+                    color = if (listening.value) Color(0xFF62E6B0)
+                    else Color(0xFF9BAED5),
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                    fontSize = 12.sp
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                Button(
+                    onClick = {
+                        if (listening.value) {
+                            context.stopService(
+                                Intent(context, WakeWordService::class.java)
+                            )
+                            listening.value = false
+                        } else if (
+                            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            startListening()
+                        } else {
+                            microphonePermission.launch(
+                                Manifest.permission.RECORD_AUDIO
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (listening.value)
+                            Color(0xFFB84050) else Blue
+                    )
+                ) {
+                    Text(
+                        if (listening.value) "STOP LISTENING"
+                        else "START LISTENING",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(Modifier.height(18.dp))
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
