@@ -75,7 +75,11 @@ class WakeWordService : Service() {
                     "MIC RECORDING"
                 else "MIC NOT RECORDING"
 
-            "HEY SOREX STATUS: $micStatus | $threadStatus | ENGINE RUNNING: $running"
+            val micCode = if (audio?.recordingState == AudioRecord.RECORDSTATE_RECORDING) "M1" else "M0"
+            val threadCode = if (thread?.isAlive == true) "T1" else "T0"
+            val runningCode = if (running) "R1" else "R0"
+
+            "STATUS $micCode $threadCode $runningCode"
         } catch (e: Exception) {
             "DIAGNOSTIC ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
