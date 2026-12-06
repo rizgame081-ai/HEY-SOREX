@@ -55,19 +55,19 @@ class WakeWordService : Service() {
                 )
 
                 detector = OpenWakeWord.Builder(this)
-                    .setModel(OpenWakeWord.BuiltInModel.HEY_MYCROFT)
-                    .setThreshold(0.2f)
+                    .setModelAsset("hey_sorex.onnx")
+                    .setThreshold(0.5f)
                     .build()
 
                 detector?.start { score ->
-                    Log.i(TAG, "HEY MYCROFT DETECTED: $score")
+                    Log.i(TAG, "HEY SOREX DETECTED: $score")
                     updateNotification(
-                        "HEY MYCROFT DETECTED! Score: %.2f".format(score)
+                        "HEY SOREX DETECTED! Score: %.2f".format(score)
                     )
                 }
 
                 updateNotification(
-                    "Mic OK. Detector startup requested; say Hey Mycroft."
+                    "Mic OK. Listening for Hey SOREX."
                 )
                 Log.i(TAG, "Detector start() requested")
             }
