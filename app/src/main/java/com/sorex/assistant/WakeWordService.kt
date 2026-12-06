@@ -79,7 +79,19 @@ class WakeWordService : Service() {
             val threadCode = if (thread?.isAlive == true) "T1" else "T0"
             val runningCode = if (running) "R1" else "R0"
 
-            "STATUS $micCode $threadCode $runningCode"
+            fun modelLoaded(name: String): String {
+                return try {
+                    val field = type.getDeclaredField(name)
+                    field.isAccessible = true
+                    if (field.get(current) != null) "1" else "0"
+                } catch (_: Exception) {
+                    "?"
+                }
+            }
+
+            "STATUS $micCode $threadCode $runningCode " +
+                "A${modelLoaded("ortEnv")} B${modelLoaded("melSpecSession")} " +
+                "C${modelLoaded("embeddingSession")} D${modelLoaded("wakeWordSession")}"
         } catch (e: Exception) {
             "DIAGNOSTIC ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
