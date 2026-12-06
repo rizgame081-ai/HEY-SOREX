@@ -147,7 +147,7 @@ fun SorexApp() {
                 Spacer(Modifier.height(16.dp))
 
                 Text(
-                    if (listening.value) "LISTENING FOR HEY MYCROFT"
+                    if (listening.value) "● MICROPHONE LISTENING • HEY SOREX"
                     else "WAKE WORD LISTENER OFF",
                     color = if (listening.value) Color(0xFF62E6B0)
                     else Color(0xFF9BAED5),

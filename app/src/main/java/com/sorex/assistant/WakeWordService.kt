@@ -10,6 +10,8 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import android.util.Log
 import com.openwakeword.OpenWakeWord
@@ -25,6 +27,59 @@ class WakeWordService : Service() {
     }
 
     private var detector: OpenWakeWord? = null
+
+    private val diagnosticHandler = Handler(Looper.getMainLooper())
+    private var lastDiagnostic: String? = null
+
+    private val diagnosticRunnable = object : Runnable {
+        override fun run() {
+            if (detector == null) return
+
+            val status = getDetectorStatus()
+
+            if (status != lastDiagnostic) {
+                lastDiagnostic = status
+                Log.i(TAG, status)
+                updateNotification(status)
+            }
+
+            diagnosticHandler.postDelayed(this, 2000L)
+        }
+    }
+
+    private fun getDetectorStatus(): String {
+        return try {
+            val current = detector
+                ?: return "Detector not available"
+
+            val type = current.javaClass
+
+            val threadField = type.getDeclaredField("processingThread")
+            threadField.isAccessible = true
+            val thread = threadField.get(current) as? Thread
+
+            val audioField = type.getDeclaredField("audioRecord")
+            audioField.isAccessible = true
+            val audio = audioField.get(current) as? AudioRecord
+
+            val runningField = type.getDeclaredField("isRunning")
+            runningField.isAccessible = true
+            val running = runningField.getBoolean(current)
+
+            val threadStatus =
+                if (thread?.isAlive == true) "THREAD ALIVE"
+                else "THREAD STOPPED"
+
+            val micStatus =
+                if (audio?.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                    "MIC RECORDING"
+                else "MIC NOT RECORDING"
+
+            "HEY SOREX STATUS: $micStatus | $threadStatus | ENGINE RUNNING: $running"
+        } catch (e: Exception) {
+            "DIAGNOSTIC ERROR: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -70,6 +125,9 @@ class WakeWordService : Service() {
                     "Mic OK. Listening for Hey SOREX."
                 )
                 Log.i(TAG, "Detector start() requested")
+                lastDiagnostic = null
+                diagnosticHandler.removeCallbacks(diagnosticRunnable)
+                diagnosticHandler.postDelayed(diagnosticRunnable, 3000L)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Wake-word startup failed", e)
@@ -197,6 +255,7 @@ class WakeWordService : Service() {
     }
 
     override fun onDestroy() {
+        diagnosticHandler.removeCallbacks(diagnosticRunnable)
         detector?.release()
         detector = null
         super.onDestroy()
