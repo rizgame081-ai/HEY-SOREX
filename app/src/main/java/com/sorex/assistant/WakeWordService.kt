@@ -14,6 +14,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.IBinder
 import android.util.Log
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import com.openwakeword.OpenWakeWord
 
 class WakeWordService : Service() {
@@ -44,6 +46,28 @@ class WakeWordService : Service() {
             }
 
             diagnosticHandler.postDelayed(this, 2000L)
+        }
+    }
+
+    private fun testWakeWordModel(): String {
+        return try {
+            val modelBytes = assets.open("hey_sorex.onnx").use { it.readBytes() }
+            val env = OrtEnvironment.getEnvironment()
+            val options = OrtSession.SessionOptions()
+
+            try {
+                val session = env.createSession(modelBytes, options)
+                try {
+                    "MODEL OK: ${session.inputNames.joinToString()}"
+                } finally {
+                    session.close()
+                }
+            } finally {
+                options.close()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Direct wake-word ONNX test failed", e)
+            "MODEL FAIL: ${e.javaClass.simpleName}: ${e.message}"
         }
     }
 
@@ -124,6 +148,15 @@ class WakeWordService : Service() {
                 updateNotification(
                     "Microphone OK. Starting wake-word engine..."
                 )
+
+                val modelTest = testWakeWordModel()
+                Log.i(TAG, modelTest)
+
+                if (!modelTest.startsWith("MODEL OK")) {
+                    updateNotification(modelTest.take(140))
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
 
                 detector = OpenWakeWord.Builder(this)
                     .setModelAsset("hey_sorex.onnx")
