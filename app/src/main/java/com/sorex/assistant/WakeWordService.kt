@@ -73,7 +73,7 @@ class WakeWordService : Service() {
 
             runCatching {
                 val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, "wakeword-error.txt")
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "wakeword-test-new.txt")
                     put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
                     put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
