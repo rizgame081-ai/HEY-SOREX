@@ -5,6 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.ContentValues
+import android.provider.MediaStore
+import android.os.Environment
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -69,9 +72,28 @@ class WakeWordService : Service() {
             val details = e.stackTraceToString()
 
             runCatching {
-                getExternalFilesDir(null)
-                    ?.resolve("wakeword-error.txt")
-                    ?.writeText(details)
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "wakeword-error.txt")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values
+                ) ?: error("Could not create error file")
+
+                contentResolver.openOutputStream(uri)?.use {
+                    it.write(details.toByteArray(Charsets.UTF_8))
+                } ?: error("Could not write error file")
+
+                val completed = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, completed, null, null)
+            }.onFailure {
+                Log.e(TAG, "Could not export ONNX error to Downloads", it)
             }
 
             Log.e(TAG, "Direct wake-word ONNX test failed", e)
