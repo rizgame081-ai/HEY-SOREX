@@ -213,11 +213,13 @@ fun SorexApp() {
                     shape = RoundedCornerShape(18.dp)
                 ) {
                     Column(Modifier.padding(18.dp)) {
-                        Text("COMING FIRST", color = Color.White,
+                        Text("COMMAND CENTRE", color = Color.White,
                             fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Voice commands • App launching • Phone calls • Alarms • Reminders",
+                            "Try: turn on my flashlight, open camera, open Wi-Fi settings, " +
+                            "open Bluetooth settings, brightness settings, phone info, " +
+                            "call followed by a name, set alarm, or remind me to…",
                             color = Color(0xFFB7C4E0),
                             fontSize = 14.sp,
                             lineHeight = 22.sp

@@ -32,6 +32,19 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Bundle built-in offline English speech model
+        run: |
+          set -euo pipefail
+          MODEL_URL="https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+          curl --fail --location --retry 3 --retry-delay 2 "$MODEL_URL" -o /tmp/vosk-model.zip
+          mkdir -p /tmp/vosk-model app/src/main/assets/model-en-us
+          unzip -q /tmp/vosk-model.zip -d /tmp/vosk-model
+          cp -a /tmp/vosk-model/vosk-model-small-en-us-0.15/. app/src/main/assets/model-en-us/
+          cat /proc/sys/kernel/random/uuid > app/src/main/assets/model-en-us/uuid
+          test -s app/src/main/assets/model-en-us/uuid
+          test -s app/src/main/assets/model-en-us/am/final.mdl
+          echo "Bundled Vosk English model successfully."
+
       - name: Build HEY SOREX
         run: gradle assembleDebug
 

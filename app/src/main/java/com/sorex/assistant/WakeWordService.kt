@@ -20,11 +20,8 @@ import android.provider.AlarmClock
 
 import android.speech.tts.UtteranceProgressListener
 
-import android.speech.SpeechRecognizer
 
-import android.speech.RecognizerIntent
 
-import android.speech.RecognitionListener
 
 import android.os.BatteryManager
 
@@ -56,6 +53,12 @@ import java.util.Locale
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import com.openwakeword.OpenWakeWord
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
+import org.vosk.android.RecognitionListener as VoskRecognitionListener
 
 class WakeWordService : Service() {
 
@@ -72,7 +75,11 @@ class WakeWordService : Service() {
     @Volatile private var ttsReady = false
     @Volatile private var pendingAcknowledgement = false
     @Volatile private var handlingCommand = false
-    private var commandRecognizer: SpeechRecognizer? = null
+    private var voskModel: Model? = null
+    private var voskRecognizer: Recognizer? = null
+    private var voskSpeechService: SpeechService? = null
+    @Volatile private var modelLoading = false
+    @Volatile private var commandResultHandled = false
     private val commandHandler = Handler(Looper.getMainLooper())
 
     private fun initializeSpeech() {
@@ -317,65 +324,146 @@ class WakeWordService : Service() {
     }
 
     private fun startOfflineCommandListening() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            !SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
-        ) {
-            finishCommand(
-                "Offline speech recognition is not available on this phone. " +
-                "Please install an offline English speech pack in your phone settings."
-            )
+        if (voskModel != null) {
+            startVoskMicrophoneRecognition()
+            return
+        }
+
+        if (modelLoading) {
+            updateNotification("Preparing the built-in offline speech model...")
+            return
+        }
+
+        modelLoading = true
+        updateNotification("Loading built-in offline English speech model...")
+
+        StorageService.unpack(
+            applicationContext,
+            "model-en-us",
+            "model",
+            { loadedModel ->
+                modelLoading = false
+                if (handlingCommand) {
+                    voskModel = loadedModel
+                    Log.i(TAG, "Bundled Vosk model loaded")
+                    startVoskMicrophoneRecognition()
+                } else {
+                    loadedModel.close()
+                }
+            },
+            { exception ->
+                modelLoading = false
+                Log.e(TAG, "Could not load bundled Vosk model", exception)
+                finishCommand(
+                    "I couldn't load my built-in speech model. " +
+                    "Please install the latest HEY SOREX app again."
+                )
+            }
+        )
+    }
+
+    private fun startVoskMicrophoneRecognition() {
+        val model = voskModel
+        if (model == null) {
+            finishCommand("My offline speech model is not ready.")
             return
         }
 
         try {
-            val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-            commandRecognizer = recognizer
+            commandResultHandled = false
 
-            recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    updateNotification("Listening for your offline command...")
+            val recognizer = Recognizer(model, 16000.0f)
+            val service = SpeechService(recognizer, 16000.0f)
+
+            voskRecognizer = recognizer
+            voskSpeechService = service
+
+            val listener = object : VoskRecognitionListener {
+                override fun onPartialResult(hypothesis: String) {
+                    // Wait for a complete phrase before executing a command.
                 }
 
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {
-                    updateNotification("Processing command offline...")
-                }
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-
-                override fun onError(error: Int) {
-                    Log.w(TAG, "Offline speech recognition error: $error")
-                    finishCommand("Sorry, I didn't catch that. Say Hey SOREX to try again.")
+                override fun onResult(hypothesis: String) {
+                    handleVoskHypothesis(hypothesis)
                 }
 
-                override fun onResults(results: Bundle?) {
-                    val spoken = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        .orEmpty()
-
-                    Log.i(TAG, "Offline command: $spoken")
-                    executeOfflineCommand(spoken)
+                override fun onFinalResult(hypothesis: String) {
+                    handleVoskHypothesis(hypothesis)
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {}
-            })
+                override fun onError(exception: Exception) {
+                    Log.e(TAG, "Vosk microphone recognition failed", exception)
+                    commandHandler.post {
+                        if (handlingCommand && !commandResultHandled) {
+                            finishCommand("I couldn't hear you. Say Hey SOREX to try again.")
+                        }
+                    }
+                }
 
-            val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                override fun onTimeout() {
+                    commandHandler.post {
+                        if (handlingCommand && !commandResultHandled) {
+                            finishCommand("I didn't hear a command. Say Hey SOREX to try again.")
+                        }
+                    }
+                }
             }
 
-            recognizer.startListening(request)
+            updateNotification("Listening with built-in offline speech recognition...")
+            if (!service.startListening(listener)) {
+                finishCommand("I couldn't start offline microphone recognition.")
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Could not start offline recognition", e)
-            finishCommand("I couldn't start offline voice recognition.")
+            Log.e(TAG, "Could not start Vosk recognition", e)
+            finishCommand("I couldn't start my built-in offline speech engine.")
+        }
+    }
+
+    private fun handleVoskHypothesis(hypothesis: String) {
+        if (!handlingCommand || commandResultHandled) return
+
+        val spoken = try {
+            JSONObject(hypothesis).optString("text").trim()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read Vosk result: $hypothesis", e)
+            ""
+        }
+
+        if (spoken.isBlank()) return
+
+        commandResultHandled = true
+        Log.i(TAG, "Vosk offline command: $spoken")
+
+        commandHandler.post {
+            if (handlingCommand) {
+                executeOfflineCommand(spoken)
+            }
+        }
+    }
+
+    private fun stopVoskRecognition() {
+        val service = voskSpeechService
+        voskSpeechService = null
+
+        if (service != null) {
+            try {
+                service.cancel()
+            } catch (e: Exception) {
+                Log.w(TAG, "Vosk cancel warning", e)
+            }
+            try {
+                service.shutdown()
+            } catch (e: Exception) {
+                Log.w(TAG, "Vosk shutdown warning", e)
+            }
+        }
+
+        val recognizer = voskRecognizer
+        voskRecognizer = null
+        try {
+            recognizer?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Vosk recognizer close warning", e)
         }
     }
 
@@ -413,7 +501,12 @@ class WakeWordService : Service() {
                 }
 
                 command.contains("turn on flashlight") ||
+                    command.contains("turn on my flashlight") ||
                     command.contains("switch on flashlight") ||
+                    command.contains("switch on my flashlight") ||
+                    command.contains("turn my flashlight on") ||
+                    command.contains("activate flashlight") ||
+                    command.contains("torch on") ||
                     command.contains("flashlight on") -> {
                     if (checkSelfPermission(Manifest.permission.CAMERA) !=
                         PackageManager.PERMISSION_GRANTED
@@ -436,7 +529,12 @@ class WakeWordService : Service() {
                 }
 
                 command.contains("turn off flashlight") ||
+                    command.contains("turn off my flashlight") ||
                     command.contains("switch off flashlight") ||
+                    command.contains("switch off my flashlight") ||
+                    command.contains("turn my flashlight off") ||
+                    command.contains("deactivate flashlight") ||
+                    command.contains("torch off") ||
                     command.contains("flashlight off") -> {
                     if (checkSelfPermission(Manifest.permission.CAMERA) !=
                         PackageManager.PERMISSION_GRANTED
@@ -605,10 +703,86 @@ class WakeWordService : Service() {
                     }
                 }
 
+
+                command == "open camera" ||
+                command == "camera" ||
+                command == "launch camera" -> {
+                    val cameraIntent = Intent(
+                        android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+                    if (cameraIntent.resolveActivity(packageManager) != null) {
+                        startActivity(cameraIntent)
+                        finishCommand("Opening camera.")
+                    } else {
+                        finishCommand("I couldn't find a camera app.")
+                    }
+                }
+
+                command == "open wifi settings" ||
+                command == "open wi-fi settings" ||
+                command == "wifi settings" ||
+                command == "wi-fi settings" -> {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    finishCommand("Opening Wi-Fi settings.")
+                }
+
+                command == "open bluetooth settings" ||
+                command == "bluetooth settings" -> {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    finishCommand("Opening Bluetooth settings.")
+                }
+
+                command == "open brightness settings" ||
+                command == "brightness settings" ||
+                command == "change brightness" -> {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    finishCommand("Opening display settings. You can adjust brightness there.")
+                }
+
+                command == "phone info" ||
+                command == "device info" ||
+                command == "about this phone" -> {
+                    val batteryManager = getSystemService(
+                        android.content.Context.BATTERY_SERVICE
+                    ) as android.os.BatteryManager
+                    val battery = batteryManager.getIntProperty(
+                        android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY
+                    )
+                    val batteryText = if (battery >= 0) "$battery percent" else "unavailable"
+
+                    finishCommand(
+                        "Your phone is a ${android.os.Build.MANUFACTURER} " +
+                        "${android.os.Build.MODEL}. Android version " +
+                        "${android.os.Build.VERSION.RELEASE}. Battery level: $batteryText."
+                    )
+                }
+
+                command.startsWith("call ") -> {
+                    startActivity(
+                        Intent(Intent.ACTION_DIAL)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    finishCommand(
+                        "Opening the dialer. Choose the contact and confirm the call yourself."
+                    )
+                }
+
                 command == "help" || command.contains("what can you do") -> {
                     finishCommand(
-                        "I can tell you the time, date and battery level, " +
-                        "change media volume, open apps and set alarms."
+                        "I can tell you the time, date, battery and phone information; " +
+                        "change media volume; control the flashlight; open apps, camera, " +
+                        "Wi-Fi, Bluetooth and display settings; open the dialer; set alarms " +
+                        "and create or manage reminders."
                     )
                 }
 
@@ -623,11 +797,7 @@ class WakeWordService : Service() {
     }
 
     private fun finishCommand(response: String) {
-        commandRecognizer?.let {
-            try { it.cancel() } catch (_: Exception) {}
-            it.destroy()
-        }
-        commandRecognizer = null
+        stopVoskRecognition()
         updateNotification(response)
 
         val engine = textToSpeech
@@ -796,8 +966,11 @@ class WakeWordService : Service() {
         detector?.release()
         detector = null
         commandHandler.removeCallbacksAndMessages(null)
-        commandRecognizer?.destroy()
-        commandRecognizer = null
+        handlingCommand = false
+        modelLoading = false
+        stopVoskRecognition()
+        voskModel?.close()
+        voskModel = null
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null
