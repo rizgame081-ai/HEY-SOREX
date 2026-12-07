@@ -153,7 +153,7 @@ class WakeWordService : Service() {
                 Log.i(TAG, modelTest)
 
                 if (!modelTest.startsWith("MODEL OK")) {
-                    updateNotification(modelTest.take(140))
+                    updateNotification(modelTest)
                     return START_STICKY
                 }
 
@@ -282,7 +282,8 @@ class WakeWordService : Service() {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("HEY SOREX")
-                .setContentText(message)
+                .setContentText(message.take(100))
+                .setStyle(Notification.BigTextStyle().bigText(message))
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
                 .build()
@@ -290,7 +291,8 @@ class WakeWordService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("HEY SOREX")
-                .setContentText(message)
+                .setContentText(message.take(100))
+                .setStyle(Notification.BigTextStyle().bigText(message))
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
                 .build()
