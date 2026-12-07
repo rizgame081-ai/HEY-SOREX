@@ -154,8 +154,7 @@ class WakeWordService : Service() {
 
                 if (!modelTest.startsWith("MODEL OK")) {
                     updateNotification(modelTest.take(140))
-                    stopSelf()
-                    return START_NOT_STICKY
+                    return START_STICKY
                 }
 
                 detector = OpenWakeWord.Builder(this)
