@@ -66,8 +66,16 @@ class WakeWordService : Service() {
                 options.close()
             }
         } catch (e: Exception) {
+            val details = e.stackTraceToString()
+
+            runCatching {
+                getExternalFilesDir(null)
+                    ?.resolve("wakeword-error.txt")
+                    ?.writeText(details)
+            }
+
             Log.e(TAG, "Direct wake-word ONNX test failed", e)
-            "MODEL FAIL: ${e.javaClass.simpleName}: ${e.message}"
+            "MODEL FAIL: ${e.javaClass.simpleName}: ${e.message}. Full details saved to wakeword-error.txt"
         }
     }
 
