@@ -58,10 +58,21 @@ fun SorexApp() {
         listening.value = true
     }
 
-    val microphonePermission = rememberLauncherForActivityResult(
+    val cameraPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) startListening()
+    }
+
+    val microphonePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (context.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            ) startListening()
+            else cameraPermission.launch(Manifest.permission.CAMERA)
+        }
     }
 
     MaterialTheme {
@@ -169,7 +180,10 @@ fun SorexApp() {
                             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                             == PackageManager.PERMISSION_GRANTED
                         ) {
-                            startListening()
+                            if (context.checkSelfPermission(Manifest.permission.CAMERA) ==
+                                PackageManager.PERMISSION_GRANTED
+                            ) startListening()
+                            else cameraPermission.launch(Manifest.permission.CAMERA)
                         } else {
                             microphonePermission.launch(
                                 Manifest.permission.RECORD_AUDIO

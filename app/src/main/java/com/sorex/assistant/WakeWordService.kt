@@ -1,5 +1,39 @@
 package com.sorex.assistant
 
+import android.app.PendingIntent
+
+import android.hardware.camera2.CameraManager
+
+import android.hardware.camera2.CameraCharacteristics
+
+import android.content.pm.PackageManager
+
+import android.Manifest
+
+import java.util.Date
+
+import java.text.DateFormat
+
+import android.os.Bundle
+
+import android.provider.AlarmClock
+
+import android.speech.tts.UtteranceProgressListener
+
+import android.speech.SpeechRecognizer
+
+import android.speech.RecognizerIntent
+
+import android.speech.RecognitionListener
+
+import android.os.BatteryManager
+
+import android.media.AudioManager
+
+import android.content.pm.ApplicationInfo
+
+import android.app.AlarmManager
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,6 +51,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.IBinder
 import android.util.Log
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import com.openwakeword.OpenWakeWord
@@ -32,6 +68,50 @@ class WakeWordService : Service() {
     }
 
     private var detector: OpenWakeWord? = null
+    private var textToSpeech: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    @Volatile private var pendingAcknowledgement = false
+    @Volatile private var handlingCommand = false
+    private var commandRecognizer: SpeechRecognizer? = null
+    private val commandHandler = Handler(Looper.getMainLooper())
+
+    private fun initializeSpeech() {
+        textToSpeech = TextToSpeech(applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val engine = textToSpeech ?: return@TextToSpeech
+
+                var languageResult = engine.setLanguage(Locale("en", "NG"))
+                if (languageResult == TextToSpeech.LANG_MISSING_DATA ||
+                    languageResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    languageResult = engine.setLanguage(Locale.US)
+                }
+
+                ttsReady = languageResult != TextToSpeech.LANG_MISSING_DATA &&
+                    languageResult != TextToSpeech.LANG_NOT_SUPPORTED
+
+                if (ttsReady && pendingAcknowledgement) {
+                    pendingAcknowledgement = false
+                    speakAcknowledgement()
+                }
+            } else {
+                Log.e(TAG, "Text-to-Speech initialization failed: $status")
+            }
+        }
+    }
+
+    private fun speakAcknowledgement() {
+        if (!ttsReady) {
+            pendingAcknowledgement = true
+            return
+        }
+
+        textToSpeech?.speak(
+            "Yes, I'm listening. How can I help you?",
+            TextToSpeech.QUEUE_FLUSH,
+            null,
+            "sorex_wake_ack"
+        )
+    }
 
     private val diagnosticHandler = Handler(Looper.getMainLooper())
     private var lastDiagnostic: String? = null
@@ -155,6 +235,7 @@ class WakeWordService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        initializeSpeech()
     }
 
     override fun onStartCommand(
@@ -188,25 +269,7 @@ class WakeWordService : Service() {
                     return START_STICKY
                 }
 
-                detector = OpenWakeWord.Builder(this)
-                    .setModelAsset("hey_sorex.onnx")
-                    .setThreshold(0.01f)
-                    .build()
-
-                detector?.start { score ->
-                    Log.i(TAG, "HEY SOREX DETECTED: $score")
-                    updateNotification(
-                        "HEY SOREX DETECTED! Score: %.2f".format(score)
-                    )
-                }
-
-                updateNotification(
-                    "Mic OK. Listening for Hey SOREX."
-                )
-                Log.i(TAG, "Detector start() requested")
-                lastDiagnostic = null
-                diagnosticHandler.removeCallbacks(diagnosticRunnable)
-                diagnosticHandler.postDelayed(diagnosticRunnable, 3000L)
+                startWakeWordDetector()
             }
         } catch (e: Exception) {
             Log.e(TAG, "Wake-word startup failed", e)
@@ -217,6 +280,399 @@ class WakeWordService : Service() {
         }
 
         return START_NOT_STICKY
+    }
+
+
+    private fun startWakeWordDetector() {
+        if (detector != null || !handlingCommand.not()) return
+
+        detector = OpenWakeWord.Builder(this)
+            .setModelAsset("hey_sorex.onnx")
+            .setThreshold(0.01f)
+            .build()
+
+        detector?.start { score ->
+            if (handlingCommand) return@start
+            handlingCommand = true
+            Log.i(TAG, "HEY SOREX DETECTED: $score")
+
+            commandHandler.post {
+                diagnosticHandler.removeCallbacks(diagnosticRunnable)
+                detector?.release()
+                detector = null
+                updateNotification("HEY SOREX detected. Preparing offline commands...")
+                speakAcknowledgement()
+                commandHandler.postDelayed(
+                    { startOfflineCommandListening() },
+                    1800L
+                )
+            }
+        }
+
+        updateNotification("Mic OK. Listening for Hey SOREX.")
+        Log.i(TAG, "Wake-word detector listening")
+        lastDiagnostic = null
+        diagnosticHandler.removeCallbacks(diagnosticRunnable)
+        diagnosticHandler.postDelayed(diagnosticRunnable, 3000L)
+    }
+
+    private fun startOfflineCommandListening() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            !SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+        ) {
+            finishCommand(
+                "Offline speech recognition is not available on this phone. " +
+                "Please install an offline English speech pack in your phone settings."
+            )
+            return
+        }
+
+        try {
+            val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            commandRecognizer = recognizer
+
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    updateNotification("Listening for your offline command...")
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    updateNotification("Processing command offline...")
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                override fun onError(error: Int) {
+                    Log.w(TAG, "Offline speech recognition error: $error")
+                    finishCommand("Sorry, I didn't catch that. Say Hey SOREX to try again.")
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val spoken = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        .orEmpty()
+
+                    Log.i(TAG, "Offline command: $spoken")
+                    executeOfflineCommand(spoken)
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {}
+            })
+
+            val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            }
+
+            recognizer.startListening(request)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not start offline recognition", e)
+            finishCommand("I couldn't start offline voice recognition.")
+        }
+    }
+
+    private fun executeOfflineCommand(raw: String) {
+        val command = raw.trim().lowercase(Locale.ROOT)
+        if (command.isBlank()) {
+            finishCommand("I didn't hear a command.")
+            return
+        }
+
+        try {
+            when {
+                command.contains("show my reminders") ||
+                    command.contains("list my reminders") ||
+                    command == "list reminders" ||
+                    command == "show reminders" -> {
+                    finishCommand(ReminderScheduler.list(this))
+                }
+
+                command == "cancel all reminders" -> {
+                    finishCommand(ReminderScheduler.cancelAll(this))
+                }
+
+                command.startsWith("cancel reminder") -> {
+                    finishCommand(ReminderScheduler.cancel(this, command))
+                }
+
+                command.contains("enable exact reminders") ||
+                    command.contains("exact alarm settings") -> {
+                    finishCommand(ReminderScheduler.openExactAlarmSettings(this))
+                }
+
+                command.startsWith("remind me") -> {
+                    finishCommand(ReminderScheduler.create(this, command))
+                }
+
+                command.contains("turn on flashlight") ||
+                    command.contains("switch on flashlight") ||
+                    command.contains("flashlight on") -> {
+                    if (checkSelfPermission(Manifest.permission.CAMERA) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        finishCommand("Please grant camera permission to use the flashlight.")
+                    } else {
+                        val camera = getSystemService(CameraManager::class.java)
+                        val id = camera.cameraIdList.firstOrNull {
+                            camera.getCameraCharacteristics(it)
+                                .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        }
+
+                        if (id == null) {
+                            finishCommand("No flashlight is available.")
+                        } else {
+                            camera.setTorchMode(id, true)
+                            finishCommand("Flashlight turned on.")
+                        }
+                    }
+                }
+
+                command.contains("turn off flashlight") ||
+                    command.contains("switch off flashlight") ||
+                    command.contains("flashlight off") -> {
+                    if (checkSelfPermission(Manifest.permission.CAMERA) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        finishCommand("Please grant camera permission to use the flashlight.")
+                    } else {
+                        val camera = getSystemService(CameraManager::class.java)
+                        val id = camera.cameraIdList.firstOrNull {
+                            camera.getCameraCharacteristics(it)
+                                .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        }
+
+                        if (id == null) {
+                            finishCommand("No flashlight is available.")
+                        } else {
+                            camera.setTorchMode(id, false)
+                            finishCommand("Flashlight turned off.")
+                        }
+                    }
+                }
+
+                command.contains("transfer money") ||
+                    command.contains("send money") ||
+                    command.contains("make a transfer") -> {
+                    finishCommand(
+                        "I can help you open your bank app. Say open bank app followed by its name. " +
+                        "Enter the recipient, amount, PIN and OTP yourself inside your bank app. " +
+                        "Check the details and approve the transfer yourself."
+                    )
+                }
+
+                command.contains("battery") || command.contains("charge") -> {
+                    val battery = getSystemService(BATTERY_SERVICE) as BatteryManager
+                    val level = battery.getIntProperty(
+                        BatteryManager.BATTERY_PROPERTY_CAPACITY
+                    )
+                    finishCommand(
+                        if (level >= 0) "Your battery is at $level percent."
+                        else "I couldn't read the battery level."
+                    )
+                }
+
+                command.contains("what time") || command == "time" ||
+                    command.contains("tell me the time") -> {
+                    val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
+                    finishCommand("The time is $time.")
+                }
+
+                command.contains("what date") || command == "date" ||
+                    command.contains("today's date") -> {
+                    val date = DateFormat.getDateInstance(DateFormat.FULL).format(Date())
+                    finishCommand("Today is $date.")
+                }
+
+                command.contains("volume up") || command.contains("increase volume") -> {
+                    val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+                    audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_RAISE,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    finishCommand("Volume increased.")
+                }
+
+                command.contains("volume down") || command.contains("decrease volume") -> {
+                    val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+                    audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_LOWER,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    finishCommand("Volume decreased.")
+                }
+
+                command.contains("mute volume") || command == "mute" -> {
+                    val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+                    audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_MUTE,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    finishCommand("Media volume muted.")
+                }
+
+                command.contains("unmute") -> {
+                    val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+                    audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_UNMUTE,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    finishCommand("Media volume unmuted.")
+                }
+
+                command.startsWith("set alarm") || command.startsWith("wake me up") -> {
+                    val match = Regex(
+                        """(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"""
+                    ).find(command)
+
+                    if (match == null) {
+                        finishCommand("Please say the alarm time, for example, set alarm for 7:30 AM.")
+                    } else {
+                        var hour = match.groupValues[1].toInt()
+                        val minute = match.groupValues[2].ifBlank { "0" }.toInt()
+                        val meridiem = match.groupValues[3]
+
+                        if (hour !in 1..12 || minute !in 0..59) {
+                            finishCommand("That alarm time is not valid.")
+                        } else {
+                            if (meridiem == "pm" && hour < 12) hour += 12
+                            if (meridiem == "am" && hour == 12) hour = 0
+
+                            val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                                putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                                putExtra(AlarmClock.EXTRA_MESSAGE, "HEY SOREX alarm")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+
+                            if (alarmIntent.resolveActivity(packageManager) != null) {
+                                startActivity(alarmIntent)
+                                finishCommand("Opening the alarm screen to confirm your alarm.")
+                            } else {
+                                finishCommand("Your phone does not have a compatible alarm app.")
+                            }
+                        }
+                    }
+                }
+
+                command.startsWith("open ") || command.startsWith("launch ") ||
+                    command.startsWith("start ") -> {
+                    val appName = command
+                        .removePrefix("open ")
+                        .removePrefix("launch ")
+                        .removePrefix("start ")
+                        .removePrefix("my bank app ")
+                        .removePrefix("bank app ")
+                        .trim()
+
+                    if (appName == "bank app" || appName == "my bank app") {
+                        finishCommand("Say open bank app followed by the bank name.")
+                        return
+                    }
+
+                    val apps = packageManager.getInstalledApplications(
+                        android.content.pm.PackageManager.GET_META_DATA
+                    )
+                    val app = apps.firstOrNull {
+                        packageManager.getApplicationLabel(it).toString()
+                            .lowercase(Locale.ROOT) == appName
+                    } ?: apps.firstOrNull {
+                        packageManager.getApplicationLabel(it).toString()
+                            .lowercase(Locale.ROOT).contains(appName)
+                    }
+
+                    val launch = app?.let {
+                        packageManager.getLaunchIntentForPackage(it.packageName)
+                    }
+
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launch)
+                        finishCommand("Opening $appName.")
+                    } else {
+                        finishCommand("I couldn't find that app on your phone.")
+                    }
+                }
+
+                command == "help" || command.contains("what can you do") -> {
+                    finishCommand(
+                        "I can tell you the time, date and battery level, " +
+                        "change media volume, open apps and set alarms."
+                    )
+                }
+
+                else -> finishCommand(
+                    "I don't know that command yet. Say help to hear what I can do."
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Command failed: $command", e)
+            finishCommand("I couldn't complete that command.")
+        }
+    }
+
+    private fun finishCommand(response: String) {
+        commandRecognizer?.let {
+            try { it.cancel() } catch (_: Exception) {}
+            it.destroy()
+        }
+        commandRecognizer = null
+        updateNotification(response)
+
+        val engine = textToSpeech
+        if (engine == null || !ttsReady) {
+            commandHandler.postDelayed({
+                handlingCommand = false
+                startWakeWordDetector()
+            }, 1500L)
+            return
+        }
+
+        engine.setOnUtteranceProgressListener(
+            object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+
+                override fun onDone(utteranceId: String?) {
+                    commandHandler.post {
+                        handlingCommand = false
+                        startWakeWordDetector()
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    commandHandler.post {
+                        handlingCommand = false
+                        startWakeWordDetector()
+                    }
+                }
+            }
+        )
+
+        val result = engine.speak(
+            response,
+            TextToSpeech.QUEUE_FLUSH,
+            null,
+            "sorex_command_response"
+        )
+
+        if (result == TextToSpeech.ERROR) {
+            commandHandler.postDelayed({
+                handlingCommand = false
+                startWakeWordDetector()
+            }, 1500L)
+        }
     }
 
     private fun testMicrophone(): Int {
@@ -339,6 +795,13 @@ class WakeWordService : Service() {
         diagnosticHandler.removeCallbacks(diagnosticRunnable)
         detector?.release()
         detector = null
+        commandHandler.removeCallbacksAndMessages(null)
+        commandRecognizer?.destroy()
+        commandRecognizer = null
+        textToSpeech?.stop()
+        textToSpeech?.shutdown()
+        textToSpeech = null
+        ttsReady = false
         super.onDestroy()
     }
 
