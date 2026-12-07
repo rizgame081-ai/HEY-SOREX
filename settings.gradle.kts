@@ -14,4 +14,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "HeySorex"
-include(":app")
+include(":app", ":openwakeword")

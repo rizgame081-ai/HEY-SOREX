@@ -145,7 +145,8 @@ class WakeWordService : Service() {
 
             "STATUS $micCode $threadCode $runningCode " +
                 "A${modelLoaded("ortEnv")} B${modelLoaded("melSpecSession")} " +
-                "C${modelLoaded("embeddingSession")} D${modelLoaded("wakeWordSession")}"
+                "C${modelLoaded("embeddingSession")} D${modelLoaded("wakeWordSession")} " +
+                "S${"%.3f".format(current.latestScore)}"
         } catch (e: Exception) {
             "DIAGNOSTIC ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
