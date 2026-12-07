@@ -189,7 +189,7 @@ class WakeWordService : Service() {
 
                 detector = OpenWakeWord.Builder(this)
                     .setModelAsset("hey_sorex.onnx")
-                    .setThreshold(0.5f)
+                    .setThreshold(0.01f)
                     .build()
 
                 detector?.start { score ->
