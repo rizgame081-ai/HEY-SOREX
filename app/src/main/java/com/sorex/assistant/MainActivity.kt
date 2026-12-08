@@ -58,22 +58,65 @@ fun SorexApp() {
         listening.value = true
     }
 
+    val contactsPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        startListening()
+    }
+
+    val callPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted &&
+            context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+        } else {
+            startListening()
+        }
+    }
+
     val cameraPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) startListening()
+        if (granted) {
+            when {
+                context.checkSelfPermission(Manifest.permission.CALL_PHONE) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    callPermission.launch(Manifest.permission.CALL_PHONE)
+
+                context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+
+                else -> startListening()
+            }
+        }
     }
 
     val microphonePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (context.checkSelfPermission(Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-            ) startListening()
-            else cameraPermission.launch(Manifest.permission.CAMERA)
+            when {
+                context.checkSelfPermission(Manifest.permission.CAMERA) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    cameraPermission.launch(Manifest.permission.CAMERA)
+
+                context.checkSelfPermission(Manifest.permission.CALL_PHONE) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    callPermission.launch(Manifest.permission.CALL_PHONE)
+
+                context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+
+                else -> startListening()
+            }
         }
     }
+
 
     MaterialTheme {
         Surface(
@@ -180,10 +223,21 @@ fun SorexApp() {
                             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                             == PackageManager.PERMISSION_GRANTED
                         ) {
-                            if (context.checkSelfPermission(Manifest.permission.CAMERA) ==
-                                PackageManager.PERMISSION_GRANTED
-                            ) startListening()
-                            else cameraPermission.launch(Manifest.permission.CAMERA)
+                            when {
+                                context.checkSelfPermission(Manifest.permission.CAMERA) !=
+                                    PackageManager.PERMISSION_GRANTED ->
+                                    cameraPermission.launch(Manifest.permission.CAMERA)
+
+                                context.checkSelfPermission(Manifest.permission.CALL_PHONE) !=
+                                    PackageManager.PERMISSION_GRANTED ->
+                                    callPermission.launch(Manifest.permission.CALL_PHONE)
+
+                                context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
+                                    PackageManager.PERMISSION_GRANTED ->
+                                    contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+
+                                else -> startListening()
+                            }
                         } else {
                             microphonePermission.launch(
                                 Manifest.permission.RECORD_AUDIO

@@ -36,8 +36,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.net.Uri
 import android.content.ContentValues
 import android.provider.MediaStore
+import android.provider.ContactsContract
 import android.os.Environment
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
@@ -754,6 +756,21 @@ class WakeWordService : Service() {
                     }
                 }
 
+                command == "open camera" ||
+                command == "camera" ||
+                command == "launch camera" -> {
+                    val cameraIntent = Intent(
+                        android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+                    if (cameraIntent.resolveActivity(packageManager) != null) {
+                        startActivity(cameraIntent)
+                        finishCommand("Opening camera.")
+                    } else {
+                        finishCommand("I couldn't find a camera app.")
+                    }
+                }
+
                 command.startsWith("open ") || command.startsWith("launch ") ||
                     command.startsWith("start ") -> {
                     val appName = command
@@ -769,19 +786,31 @@ class WakeWordService : Service() {
                         return
                     }
 
-                    val apps = packageManager.getInstalledApplications(
-                        android.content.pm.PackageManager.GET_META_DATA
+                    val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                    }
+                    val launchableApps = packageManager.queryIntentActivities(
+                        launcherIntent,
+                        0
                     )
-                    val app = apps.firstOrNull {
-                        packageManager.getApplicationLabel(it).toString()
-                            .lowercase(Locale.ROOT) == appName
-                    } ?: apps.firstOrNull {
-                        packageManager.getApplicationLabel(it).toString()
-                            .lowercase(Locale.ROOT).contains(appName)
+
+                    val match = launchableApps.firstOrNull {
+                        it.loadLabel(packageManager).toString()
+                            .equals(appName, ignoreCase = true)
+                    } ?: launchableApps.firstOrNull {
+                        it.loadLabel(packageManager).toString()
+                            .startsWith(appName, ignoreCase = true)
+                    } ?: launchableApps.firstOrNull {
+                        it.loadLabel(packageManager).toString()
+                            .contains(appName, ignoreCase = true)
                     }
 
-                    val launch = app?.let {
-                        packageManager.getLaunchIntentForPackage(it.packageName)
+                    val launch = match?.activityInfo?.let { info ->
+                        Intent(Intent.ACTION_MAIN).apply {
+                            addCategory(Intent.CATEGORY_LAUNCHER)
+                            setClassName(info.packageName, info.name)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
                     }
 
                     if (launch != null) {
@@ -793,21 +822,6 @@ class WakeWordService : Service() {
                     }
                 }
 
-
-                command == "open camera" ||
-                command == "camera" ||
-                command == "launch camera" -> {
-                    val cameraIntent = Intent(
-                        android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-                    if (cameraIntent.resolveActivity(packageManager) != null) {
-                        startActivity(cameraIntent)
-                        finishCommand("Opening camera.")
-                    } else {
-                        finishCommand("I couldn't find a camera app.")
-                    }
-                }
 
                 command == "open wifi settings" ||
                 command == "open wi-fi settings" ||
@@ -858,13 +872,100 @@ class WakeWordService : Service() {
                 }
 
                 command.startsWith("call ") -> {
+                    val target = command.removePrefix("call").trim()
+
+                    if (target.isBlank()) {
+                        finishCommand("Say call followed by a contact name or phone number.")
+                        return
+                    }
+
+                    if (checkSelfPermission(Manifest.permission.CALL_PHONE) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        finishCommand("Please grant Phone permission to allow direct calls.")
+                        return
+                    }
+
+                    val compactNumber = target.replace(Regex("[^+0-9]"), "")
+                    val isPhoneNumber =
+                        Regex("^\\+?\\d{7,15}$").matches(compactNumber)
+
+                    val resolvedContact: Pair<String, String>? =
+                        if (isPhoneNumber) {
+                            target to compactNumber
+                        } else {
+                            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                finishCommand("Please grant Contacts permission to call people by name.")
+                                return
+                            }
+
+                            val matches = mutableListOf<Pair<String, String>>()
+                            val contactUri =
+                                ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI
+                                    .buildUpon()
+                                    .appendPath(target)
+                                    .build()
+
+                            val projection = arrayOf(
+                                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                                ContactsContract.CommonDataKinds.Phone.NUMBER
+                            )
+
+                            contentResolver.query(
+                                contactUri,
+                                projection,
+                                null,
+                                null,
+                                null
+                            )?.use { cursor ->
+                                val nameIndex = cursor.getColumnIndexOrThrow(
+                                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                                )
+                                val numberIndex = cursor.getColumnIndexOrThrow(
+                                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                                )
+
+                                while (cursor.moveToNext()) {
+                                    val name = cursor.getString(nameIndex) ?: target
+                                    val number = cursor.getString(numberIndex) ?: ""
+                                    if (number.isNotBlank()) {
+                                        matches.add(name to number)
+                                    }
+                                }
+                            }
+
+                            val exactMatches = matches.filter {
+                                it.first.equals(target, ignoreCase = true)
+                            }
+                            val candidates =
+                                if (exactMatches.isNotEmpty()) exactMatches else matches
+                            val distinctNames = candidates.map { it.first }
+                                .distinctBy { it.lowercase(Locale.ROOT) }
+                            val distinctNumbers = candidates.map { it.second }.distinct()
+
+                            when {
+                                candidates.isEmpty() -> {
+                                    finishCommand("I couldn't find that contact. Please say the person's saved name or phone number.")
+                                    return
+                                }
+                                distinctNames.size > 1 || distinctNumbers.size > 1 -> {
+                                    finishCommand("I found more than one matching contact or number. Please say the person's full name.")
+                                    return
+                                }
+                                else -> candidates.first()
+                            }
+                        }
+
+                    val phoneNumber = resolvedContact.second
                     startActivity(
-                        Intent(Intent.ACTION_DIAL)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        Intent(
+                            Intent.ACTION_CALL,
+                            Uri.fromParts("tel", phoneNumber, null)
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     )
-                    finishCommand(
-                        "Opening the dialer. Choose the contact and confirm the call yourself."
-                    )
+                    finishCommand("Calling ${resolvedContact.first}.")
                 }
 
                 command == "help" || command.contains("what can you do") -> {
