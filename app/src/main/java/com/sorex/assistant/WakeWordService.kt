@@ -74,6 +74,7 @@ class WakeWordService : Service() {
     private var textToSpeech: TextToSpeech? = null
     @Volatile private var ttsReady = false
     @Volatile private var pendingAcknowledgement = false
+    private var afterAcknowledgement: (() -> Unit)? = null
     @Volatile private var handlingCommand = false
     private var voskModel: Model? = null
     private var voskRecognizer: Recognizer? = null
@@ -102,22 +103,64 @@ class WakeWordService : Service() {
                 }
             } else {
                 Log.e(TAG, "Text-to-Speech initialization failed: $status")
+                if (pendingAcknowledgement) {
+                    pendingAcknowledgement = false
+                    completeAcknowledgementAfter(300L)
+                }
             }
         }
     }
 
-    private fun speakAcknowledgement() {
+    private fun completeAcknowledgementAfter(delayMillis: Long) {
+        commandHandler.post {
+            val callback = afterAcknowledgement ?: return@post
+            afterAcknowledgement = null
+            commandHandler.postDelayed(callback, delayMillis)
+        }
+    }
+
+    private fun speakAcknowledgement(onComplete: (() -> Unit)? = null) {
+        if (onComplete != null) afterAcknowledgement = onComplete
+
         if (!ttsReady) {
             pendingAcknowledgement = true
             return
         }
 
-        textToSpeech?.speak(
+        val engine = textToSpeech
+        if (engine == null) {
+            completeAcknowledgementAfter(500L)
+            return
+        }
+
+        engine.setOnUtteranceProgressListener(
+            object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == "sorex_wake_ack") {
+                        completeAcknowledgementAfter(400L)
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId == "sorex_wake_ack") {
+                        completeAcknowledgementAfter(700L)
+                    }
+                }
+            }
+        )
+
+        val result = engine.speak(
             "Yes, I'm listening. How can I help you?",
             TextToSpeech.QUEUE_FLUSH,
             null,
             "sorex_wake_ack"
         )
+        if (result == TextToSpeech.ERROR) {
+            completeAcknowledgementAfter(700L)
+        }
     }
 
     private val diagnosticHandler = Handler(Looper.getMainLooper())
@@ -308,11 +351,9 @@ class WakeWordService : Service() {
                 detector?.release()
                 detector = null
                 updateNotification("HEY SOREX detected. Preparing offline commands...")
-                speakAcknowledgement()
-                commandHandler.postDelayed(
-                    { startOfflineCommandListening() },
-                    1800L
-                )
+                speakAcknowledgement {
+                    if (handlingCommand) startOfflineCommandListening()
+                }
             }
         }
 
@@ -378,33 +419,115 @@ class WakeWordService : Service() {
             voskRecognizer = recognizer
             voskSpeechService = service
 
+            val voskSegments = mutableListOf<String>()
+
+            fun extractVoskText(hypothesis: String): String {
+                return try {
+                    JSONObject(hypothesis).optString("text").trim()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not read Vosk result: $hypothesis", e)
+                    ""
+                }
+            }
+
+            fun mergeVoskText(first: String, second: String): String {
+                if (first.isBlank()) return second.trim()
+                if (second.isBlank()) return first.trim()
+
+                val a = first.trim().split(Regex("\\s+"))
+                val b = second.trim().split(Regex("\\s+"))
+                fun normal(word: String) =
+                    word.lowercase().trim { !it.isLetterOrDigit() }
+
+                val na = a.map { normal(it) }
+                val nb = b.map { normal(it) }
+
+                if (nb.size >= na.size && nb.take(na.size) == na) return second.trim()
+                if (na.size >= nb.size && na.take(nb.size) == nb) return first.trim()
+
+                val overlapLimit = minOf(na.size, nb.size)
+                var overlap = 0
+                for (size in overlapLimit downTo 1) {
+                    if (na.takeLast(size) == nb.take(size)) {
+                        overlap = size
+                        break
+                    }
+                }
+
+                return (a + b.drop(overlap)).joinToString(" ")
+            }
+
+            fun saveVoskSegment(hypothesis: String) {
+                val segment = extractVoskText(hypothesis)
+                if (segment.isBlank()) return
+
+                val previous = voskSegments.joinToString(" ")
+                voskSegments.clear()
+                voskSegments.add(mergeVoskText(previous, segment))
+                Log.d(TAG, "Vosk speech segment collected: $segment")
+            }
+
+            fun executeCollectedVoskSpeech(emptyMessage: String) {
+                val complete = voskSegments.joinToString(" ").trim()
+                voskSegments.clear()
+
+                if (handlingCommand && !commandResultHandled) {
+                    if (complete.isNotBlank()) {
+                        Log.i(TAG, "Vosk complete command: $complete")
+                        handleVoskHypothesis(JSONObject().put("text", complete).toString())
+                    } else {
+                        finishCommand(emptyMessage)
+                    }
+                }
+            }
+
             val listener = object : VoskRecognitionListener {
                 override fun onPartialResult(hypothesis: String) {
-                    // Wait for a complete phrase before executing a command.
+                    // Partial speech is not executed.
                 }
 
                 override fun onResult(hypothesis: String) {
-                    handleVoskHypothesis(hypothesis)
+                    commandHandler.post {
+                        if (handlingCommand && !commandResultHandled) {
+                            saveVoskSegment(hypothesis)
+                        }
+                    }
                 }
 
                 override fun onFinalResult(hypothesis: String) {
-                    handleVoskHypothesis(hypothesis)
+                    commandHandler.post {
+                        if (!handlingCommand || commandResultHandled) return@post
+
+                        val finalText = extractVoskText(hypothesis)
+                        val collected = voskSegments.joinToString(" ")
+                        voskSegments.clear()
+
+                        val complete = mergeVoskText(collected, finalText)
+                        if (complete.isNotBlank()) {
+                            Log.i(TAG, "Vosk final command: $complete")
+                            handleVoskHypothesis(
+                                JSONObject().put("text", complete).toString()
+                            )
+                        } else {
+                            finishCommand("I didn't hear a command. Say Hey SOREX to try again.")
+                        }
+                    }
                 }
 
                 override fun onError(exception: Exception) {
                     Log.e(TAG, "Vosk microphone recognition failed", exception)
                     commandHandler.post {
-                        if (handlingCommand && !commandResultHandled) {
-                            finishCommand("I couldn't hear you. Say Hey SOREX to try again.")
-                        }
+                        executeCollectedVoskSpeech(
+                            "I couldn't hear you. Say Hey SOREX to try again."
+                        )
                     }
                 }
 
                 override fun onTimeout() {
                     commandHandler.post {
-                        if (handlingCommand && !commandResultHandled) {
-                            finishCommand("I didn't hear a command. Say Hey SOREX to try again.")
-                        }
+                        executeCollectedVoskSpeech(
+                            "I didn't hear a command. Say Hey SOREX to try again."
+                        )
                     }
                 }
             }
