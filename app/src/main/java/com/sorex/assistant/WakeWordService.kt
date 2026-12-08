@@ -787,7 +787,7 @@ class WakeWordService : Service() {
                 }
 
                 else -> finishCommand(
-                    "I don't know that command yet. Say help to hear what I can do."
+                    "I heard: $command. I don't recognise that request yet."
                 )
             }
         } catch (e: Exception) {
