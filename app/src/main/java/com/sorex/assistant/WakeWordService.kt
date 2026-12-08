@@ -890,7 +890,7 @@ class WakeWordService : Service() {
                     val isPhoneNumber =
                         Regex("^\\+?\\d{7,15}$").matches(compactNumber)
 
-                    val resolvedContact: Pair<String, String>? =
+                    val resolvedContact: Pair<String, String> =
                         if (isPhoneNumber) {
                             target to compactNumber
                         } else {
