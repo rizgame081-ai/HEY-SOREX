@@ -69,7 +69,10 @@ class SorexRecognitionService : RecognitionService() {
                     if (isCurrent(listener)) listener.partialResults(partialResults)
                 }
 
-})
+            override fun onEvent(eventType: Int, params: Bundle?) {
+                // Required by Android RecognitionListener; no matching callback API exists here.
+            }
+        })
 
             recognizer.startListening(Intent(recognizerIntent))
         } catch (e: Exception) {
