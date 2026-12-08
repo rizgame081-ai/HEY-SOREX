@@ -483,13 +483,32 @@ class WakeWordService : Service() {
 
             val listener = object : VoskRecognitionListener {
                 override fun onPartialResult(hypothesis: String) {
-                    // Partial speech is not executed.
+                    val partial = try {
+                        JSONObject(hypothesis).optString("partial").trim()
+                    } catch (e: Exception) {
+                        ""
+                    }
+
+                    if (partial.isNotBlank()) {
+                        commandHandler.post {
+                            if (handlingCommand && !commandResultHandled) {
+                                updateNotification("Hearing: $partial")
+                            }
+                        }
+                    }
                 }
 
                 override fun onResult(hypothesis: String) {
                     commandHandler.post {
                         if (handlingCommand && !commandResultHandled) {
-                            saveVoskSegment(hypothesis)
+                            val recognized = extractVoskText(hypothesis)
+                            if (recognized.isNotBlank()) {
+                                Log.i(TAG, "Vosk recognized command: $recognized")
+                                updateNotification("Recognized: $recognized")
+                                handleVoskHypothesis(
+                                    JSONObject().put("text", recognized).toString()
+                                )
+                            }
                         }
                     }
                 }
