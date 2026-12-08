@@ -1,5 +1,11 @@
 package com.sorex.assistant
 
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.service.voice.VoiceInteractionService
+
 import android.app.PendingIntent
 
 import android.hardware.camera2.CameraManager
@@ -79,6 +85,31 @@ class WakeWordService : Service() {
     @Volatile private var commandResultHandled = false
     private val commandHandler = Handler(Looper.getMainLooper())
 
+    private fun applyPreferredVoice(engine: TextToSpeech) {
+        val gender = getSharedPreferences("sorex_preferences", MODE_PRIVATE)
+            .getString("voice_gender", "female") ?: "female"
+
+        val voices = engine.voices ?: emptySet()
+        val selectedVoice = voices.firstOrNull { voice ->
+            val name = voice.name.lowercase()
+            val isEnglish = voice.locale.language == "en"
+            val matches = if (gender == "female") {
+                name.contains("female")
+            } else {
+                name.contains("male") && !name.contains("female")
+            }
+            isEnglish && matches
+        }
+
+        if (selectedVoice != null) {
+            engine.voice = selectedVoice
+            engine.setPitch(1.0f)
+        } else {
+            engine.setPitch(if (gender == "male") 0.88f else 1.12f)
+        }
+        engine.setSpeechRate(1.0f)
+    }
+
     private fun initializeSpeech() {
         textToSpeech = TextToSpeech(applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -92,6 +123,8 @@ class WakeWordService : Service() {
 
                 ttsReady = languageResult != TextToSpeech.LANG_MISSING_DATA &&
                     languageResult != TextToSpeech.LANG_NOT_SUPPORTED
+
+                if (ttsReady) applyPreferredVoice(engine)
 
                 if (ttsReady && pendingAcknowledgement) {
                     pendingAcknowledgement = false
@@ -129,6 +162,7 @@ class WakeWordService : Service() {
             return
         }
 
+        applyPreferredVoice(engine)
         engine.setOnUtteranceProgressListener(
             object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
@@ -462,11 +496,12 @@ class WakeWordService : Service() {
                     override fun onResults(results: Bundle?) {
                         if (!handlingCommand || commandResultHandled) return
 
-                        val spoken = results
+                        val alternatives = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            ?.trim()
+                            ?.filter { it.isNotBlank() }
                             .orEmpty()
+
+                        val spoken = selectSpeechTranscript(alternatives)
 
                         if (spoken.isBlank()) {
                             commandResultHandled = true
@@ -540,6 +575,126 @@ class WakeWordService : Service() {
         executeOfflineCommand(command)
     }
 
+    private fun normalizeCommand(raw: String): String {
+        var command = raw.lowercase(Locale.ROOT)
+            .replace(Regex("""[^\p{L}\p{N}+]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        command = command.replace(
+            Regex("""^(?:(?:hey sorex|please|kindly|can you|could you|would you|will you)\s+)+"""),
+            ""
+        )
+
+        command = command.replace(
+            Regex("""\s+(?:please|kindly|for me|now|thanks)$"""),
+            ""
+        ).trim()
+
+        return command
+    }
+
+    private fun isFlashlightCommand(command: String, turnOn: Boolean): Boolean {
+        val words = command.split(" ").filter { it.isNotBlank() }.toSet()
+
+        val hasDevice =
+            words.contains("flashlight") ||
+            words.contains("torch") ||
+            words.contains("torchlight") ||
+            (words.contains("flash") && words.contains("light")) ||
+            (words.contains("light") && (words.contains("my") || words.contains("phone")))
+
+        if (!hasDevice) return false
+
+        val direction = if (turnOn) "on" else "off"
+        if (!words.contains(direction)) return false
+
+        val actionWords = if (turnOn) {
+            setOf("turn", "switch", "activate", "enable", "power", "put", "make")
+        } else {
+            setOf("turn", "switch", "deactivate", "disable", "power")
+        }
+
+        val hasAction = words.any { it in actionWords }
+        val directDevicePhrase =
+            command.endsWith("torch $direction") ||
+            command.endsWith("torchlight $direction") ||
+            command.endsWith("flashlight $direction") ||
+            (words.contains("my") && command.endsWith("light $direction"))
+
+        return hasAction || directDevicePhrase
+    }
+
+    private fun isRecognizedNonSensitiveCommand(raw: String): Boolean {
+        val command = normalizeCommand(raw)
+        if (command.isBlank()) return false
+
+        return isFlashlightCommand(command, true) ||
+            isFlashlightCommand(command, false) ||
+            command == "camera" ||
+            command == "open camera" ||
+            command == "launch camera" ||
+            command.contains("take a photo") ||
+            command.contains("take a picture") ||
+            command.startsWith("open ") ||
+            command.startsWith("launch ") ||
+            command.startsWith("start ") ||
+            command.contains("what is the time") ||
+            command.contains("whats the time") ||
+            command.contains("tell me the time") ||
+            command == "time" ||
+            command.contains("what is the date") ||
+            command.contains("whats the date") ||
+            command.contains("today date") ||
+            command == "date" ||
+            command.contains("battery") ||
+            command.contains("charge") ||
+            command.contains("volume up") ||
+            command.contains("turn up the volume") ||
+            command.contains("increase volume") ||
+            command.contains("make the volume louder") ||
+            command.contains("volume down") ||
+            command.contains("turn down the volume") ||
+            command.contains("decrease volume") ||
+            command.contains("mute") ||
+            command.contains("unmute") ||
+            command == "help" ||
+            command.contains("what can you do") ||
+            command == "phone info" ||
+            command == "device info" ||
+            command == "about this phone"
+    }
+
+    private fun selectSpeechTranscript(alternatives: List<String>): String {
+        val candidates = alternatives
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        val first = candidates.firstOrNull().orEmpty()
+        if (first.isBlank()) return ""
+
+        val firstNormalized = normalizeCommand(first)
+
+        // Never use a lower-ranked transcript to initiate calls,
+        // create reminders/alarms, or interpret money-transfer requests.
+        val sensitiveCommand =
+            firstNormalized.startsWith("call ") ||
+            firstNormalized.startsWith("remind me") ||
+            firstNormalized.startsWith("set alarm") ||
+            firstNormalized.startsWith("wake me up") ||
+            firstNormalized.contains("transfer money") ||
+            firstNormalized.contains("send money") ||
+            firstNormalized.contains("make a transfer")
+
+        if (sensitiveCommand || isRecognizedNonSensitiveCommand(first)) {
+            return first
+        }
+
+        return candidates.firstOrNull {
+            isRecognizedNonSensitiveCommand(it)
+        } ?: first
+    }
+
     private fun stopDeviceSpeechRecognition() {
         val recognizer = speechRecognizer
         speechRecognizer = null
@@ -559,8 +714,92 @@ class WakeWordService : Service() {
         }
     }
 
+    private fun launchActivityWithAssistant(
+        activityIntent: Intent,
+        successMessage: String,
+        failureMessage: String
+    ) {
+        val launchIntent = Intent(activityIntent).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        // Resolve implicit intents before startVoiceActivity adds CATEGORY_VOICE.
+        if (launchIntent.component == null) {
+            val resolved = packageManager.resolveActivity(
+                launchIntent,
+                PackageManager.MATCH_DEFAULT_ONLY
+            )?.activityInfo
+
+            if (resolved != null) {
+                launchIntent.component = ComponentName(
+                    resolved.packageName,
+                    resolved.name
+                )
+            }
+        }
+
+        val assistantComponent = ComponentName(
+            this,
+            SorexVoiceInteractionService::class.java
+        )
+
+        val assistantIsActive = VoiceInteractionService.isActiveService(
+            this,
+            assistantComponent
+        )
+
+        if (assistantIsActive) {
+            val bridgeIntent = Intent(
+                SorexVoiceInteractionService.ACTION_LAUNCH_ACTIVITY
+            ).apply {
+                setPackage(packageName)
+                putExtra(
+                    SorexVoiceInteractionService.EXTRA_ACTIVITY_INTENT,
+                    launchIntent
+                )
+            }
+
+            sendOrderedBroadcast(
+                bridgeIntent,
+                null,
+                object : BroadcastReceiver() {
+                    override fun onReceive(
+                        context: Context?,
+                        intent: Intent?
+                    ) {
+                        if (resultCode == Activity.RESULT_OK) {
+                            finishCommand(successMessage)
+                            return
+                        }
+
+                        try {
+                            startActivity(launchIntent)
+                            finishCommand(successMessage)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Activity launch failed", e)
+                            finishCommand(failureMessage)
+                        }
+                    }
+                },
+                commandHandler,
+                Activity.RESULT_CANCELED,
+                null,
+                null
+            )
+            return
+        }
+
+        try {
+            startActivity(launchIntent)
+            finishCommand(successMessage)
+        } catch (e: Exception) {
+            Log.e(TAG, "Activity launch failed", e)
+            finishCommand(failureMessage)
+        }
+    }
+
     private fun executeOfflineCommand(raw: String) {
-        val command = raw.trim().lowercase(Locale.ROOT)
+        val command = normalizeCommand(raw)
         if (command.isBlank()) {
             finishCommand("I didn't hear a command.")
             return
@@ -592,14 +831,7 @@ class WakeWordService : Service() {
                     finishCommand(ReminderScheduler.create(this, command))
                 }
 
-                command.contains("turn on flashlight") ||
-                    command.contains("turn on my flashlight") ||
-                    command.contains("switch on flashlight") ||
-                    command.contains("switch on my flashlight") ||
-                    command.contains("turn my flashlight on") ||
-                    command.contains("activate flashlight") ||
-                    command.contains("torch on") ||
-                    command.contains("flashlight on") -> {
+                isFlashlightCommand(command, true) -> {
                     if (checkSelfPermission(Manifest.permission.CAMERA) !=
                         PackageManager.PERMISSION_GRANTED
                     ) {
@@ -620,14 +852,7 @@ class WakeWordService : Service() {
                     }
                 }
 
-                command.contains("turn off flashlight") ||
-                    command.contains("turn off my flashlight") ||
-                    command.contains("switch off flashlight") ||
-                    command.contains("switch off my flashlight") ||
-                    command.contains("turn my flashlight off") ||
-                    command.contains("deactivate flashlight") ||
-                    command.contains("torch off") ||
-                    command.contains("flashlight off") -> {
+                isFlashlightCommand(command, false) -> {
                     if (checkSelfPermission(Manifest.permission.CAMERA) !=
                         PackageManager.PERMISSION_GRANTED
                     ) {
@@ -747,8 +972,11 @@ class WakeWordService : Service() {
                             }
 
                             if (alarmIntent.resolveActivity(packageManager) != null) {
-                                startActivity(alarmIntent)
-                                finishCommand("Opening the alarm screen to confirm your alarm.")
+                                launchActivityWithAssistant(
+                                    alarmIntent,
+                                    "Opening the alarm screen to confirm your alarm.",
+                                    "I couldn't open the alarm screen."
+                                )
                             } else {
                                 finishCommand("Your phone does not have a compatible alarm app.")
                             }
@@ -758,14 +986,21 @@ class WakeWordService : Service() {
 
                 command == "open camera" ||
                 command == "camera" ||
-                command == "launch camera" -> {
+                command == "launch camera" ||
+                command.contains("take a photo") ||
+                command.contains("take a picture") ||
+                command.contains("open my camera") ||
+                command.contains("launch my camera") -> {
                     val cameraIntent = Intent(
                         android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
                     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
                     if (cameraIntent.resolveActivity(packageManager) != null) {
-                        startActivity(cameraIntent)
-                        finishCommand("Opening camera.")
+                        launchActivityWithAssistant(
+                            cameraIntent,
+                            "Opening camera.",
+                            "I couldn't open the camera."
+                        )
                     } else {
                         finishCommand("I couldn't find a camera app.")
                     }
@@ -779,6 +1014,8 @@ class WakeWordService : Service() {
                         .removePrefix("start ")
                         .removePrefix("my bank app ")
                         .removePrefix("bank app ")
+                        .removePrefix("my ")
+                        .removeSuffix(" app")
                         .trim()
 
                     if (appName == "bank app" || appName == "my bank app") {
@@ -814,9 +1051,11 @@ class WakeWordService : Service() {
                     }
 
                     if (launch != null) {
-                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(launch)
-                        finishCommand("Opening $appName.")
+                        launchActivityWithAssistant(
+                            launch,
+                            "Opening $appName.",
+                            "I couldn't open $appName. Please check that HEY SOREX is your default assistant."
+                        )
                     } else {
                         finishCommand("I couldn't find that app on your phone.")
                     }
@@ -827,30 +1066,30 @@ class WakeWordService : Service() {
                 command == "open wi-fi settings" ||
                 command == "wifi settings" ||
                 command == "wi-fi settings" -> {
-                    startActivity(
-                        Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    launchActivityWithAssistant(
+                        Intent(android.provider.Settings.ACTION_WIFI_SETTINGS),
+                        "Opening Wi-Fi settings.",
+                        "I couldn't open Wi-Fi settings."
                     )
-                    finishCommand("Opening Wi-Fi settings.")
                 }
 
                 command == "open bluetooth settings" ||
                 command == "bluetooth settings" -> {
-                    startActivity(
-                        Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    launchActivityWithAssistant(
+                        Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS),
+                        "Opening Bluetooth settings.",
+                        "I couldn't open Bluetooth settings."
                     )
-                    finishCommand("Opening Bluetooth settings.")
                 }
 
                 command == "open brightness settings" ||
                 command == "brightness settings" ||
                 command == "change brightness" -> {
-                    startActivity(
-                        Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    launchActivityWithAssistant(
+                        Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS),
+                        "Opening display settings. You can adjust brightness there.",
+                        "I couldn't open display settings."
                     )
-                    finishCommand("Opening display settings. You can adjust brightness there.")
                 }
 
                 command == "phone info" ||
@@ -959,13 +1198,16 @@ class WakeWordService : Service() {
                         }
 
                     val phoneNumber = resolvedContact.second
-                    startActivity(
-                        Intent(
-                            Intent.ACTION_CALL,
-                            Uri.fromParts("tel", phoneNumber, null)
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val callIntent = Intent(
+                        Intent.ACTION_CALL,
+                        Uri.fromParts("tel", phoneNumber, null)
                     )
-                    finishCommand("Calling ${resolvedContact.first}.")
+
+                    launchActivityWithAssistant(
+                        callIntent,
+                        "Calling ${resolvedContact.first}.",
+                        "I couldn't start the call to ${resolvedContact.first}."
+                    )
                 }
 
                 command == "help" || command.contains("what can you do") -> {
@@ -1000,6 +1242,7 @@ class WakeWordService : Service() {
             return
         }
 
+        applyPreferredVoice(engine)
         engine.setOnUtteranceProgressListener(
             object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}

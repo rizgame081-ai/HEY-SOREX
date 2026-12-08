@@ -6,6 +6,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.app.role.RoleManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.remember
@@ -37,14 +38,48 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val Navy = Color(0xFF080D20)
-private val Blue = Color(0xFF367BFF)
-private val Purple = Color(0xFF8755FF)
+private val Navy = Color(0xFF100D24)
+private val Blue = Color(0xFF8C7CFF)
+private val Purple = Color(0xFFE58BCB)
 
 @Composable
 fun SorexApp() {
     val context = LocalContext.current
+    val preferences = remember(context) {
+        context.getSharedPreferences("sorex_preferences", 0)
+    }
+    val voicePreference = remember(preferences) {
+        mutableStateOf(preferences.getString("voice_gender", "female") ?: "female")
+    }
+
     val listening = remember { mutableStateOf(false) }
+
+    val roleManager = remember(context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.getSystemService(RoleManager::class.java)
+        } else null
+    }
+
+    val assistantSelected = remember {
+        mutableStateOf(
+            roleManager?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+        )
+    }
+
+    val assistantStatus = remember { mutableStateOf("") }
+
+    val assistantRoleLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        assistantSelected.value =
+            roleManager?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+
+        assistantStatus.value = if (assistantSelected.value) {
+            "HEY SOREX is now your default assistant."
+        } else {
+            "Android did not change the default assistant."
+        }
+    }
 
     val startListening: () -> Unit = {
         val intent = Intent(context, WakeWordService::class.java).apply {
@@ -128,7 +163,7 @@ fun SorexApp() {
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Navy, Color(0xFF111A3A), Navy)
+                            listOf(Navy, Color(0xFF292044), Color(0xFF17152D))
                         )
                     )
                     .padding(24.dp),
@@ -137,7 +172,7 @@ fun SorexApp() {
                 Spacer(Modifier.height(30.dp))
 
                 Text(
-                    "HEY SOREX",
+                    "HEY SOREX ✨",
                     color = Color.White,
                     fontSize = 30.sp,
                     fontWeight = FontWeight.Bold
@@ -154,9 +189,11 @@ fun SorexApp() {
 
                 Box(
                     modifier = Modifier
-                        .size(190.dp)
+                        .size(160.dp)
                         .background(
-                            Brush.linearGradient(listOf(Blue, Purple)),
+                            Brush.linearGradient(
+                                listOf(Color(0xFFFFA8D5), Blue, Color(0xFF7BD8FF))
+                            ),
                             CircleShape
                         ),
                     contentAlignment = Alignment.Center
@@ -257,6 +294,59 @@ fun SorexApp() {
                     )
                 }
 
+                Spacer(Modifier.height(14.dp))
+
+                Button(
+                    onClick = {
+                        val manager = roleManager
+
+                        when {
+                            manager == null -> {
+                                assistantStatus.value =
+                                    "Assistant selection is unavailable on this Android version."
+                            }
+
+                            !manager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) -> {
+                                assistantStatus.value =
+                                    "Your phone does not expose the default assistant option."
+                            }
+
+                            manager.isRoleHeld(RoleManager.ROLE_ASSISTANT) -> {
+                                assistantSelected.value = true
+                                assistantStatus.value =
+                                    "HEY SOREX is already your default assistant."
+                            }
+
+                            else -> {
+                                assistantRoleLauncher.launch(
+                                    manager.createRequestRoleIntent(
+                                        RoleManager.ROLE_ASSISTANT
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Purple
+                    )
+                ) {
+                    Text(
+                        if (assistantSelected.value) "DEFAULT ASSISTANT ACTIVE"
+                        else "MAKE HEY SOREX DEFAULT ASSISTANT",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (assistantStatus.value.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        assistantStatus.value,
+                        color = Color(0xFFB7C4E0),
+                        fontSize = 12.sp
+                    )
+                }
+
                 Spacer(Modifier.height(18.dp))
 
                 Card(
@@ -269,6 +359,51 @@ fun SorexApp() {
                     Column(Modifier.padding(18.dp)) {
                         Text("COMMAND CENTRE", color = Color.White,
                             fontWeight = FontWeight.Bold)
+
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "VOICE STYLE",
+                            color = Color(0xFFFFC6E5),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    preferences.edit().putString("voice_gender", "female").apply()
+                                    voicePreference.value = "female"
+                                },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (voicePreference.value == "female") Purple else Color(0xFF403653)
+                                )
+                            ) {
+                                Text("FEMALE")
+                            }
+                            Button(
+                                onClick = {
+                                    preferences.edit().putString("voice_gender", "male").apply()
+                                    voicePreference.value = "male"
+                                },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (voicePreference.value == "male") Blue else Color(0xFF403653)
+                                )
+                            ) {
+                                Text("MALE")
+                            }
+                        }
+                        Text(
+                            "Uses an installed matching voice when available; otherwise adjusts pitch.",
+                            color = Color(0xFFD2C5E8),
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        )
+                        Spacer(Modifier.height(14.dp))
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "Try: turn on my flashlight, open camera, open Wi-Fi settings, " +
