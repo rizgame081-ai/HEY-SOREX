@@ -53,12 +53,9 @@ import java.util.Locale
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import com.openwakeword.OpenWakeWord
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.SpeechService
-import org.vosk.android.StorageService
-import org.vosk.android.RecognitionListener as VoskRecognitionListener
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 
 class WakeWordService : Service() {
 
@@ -76,10 +73,7 @@ class WakeWordService : Service() {
     @Volatile private var pendingAcknowledgement = false
     private var afterAcknowledgement: (() -> Unit)? = null
     @Volatile private var handlingCommand = false
-    private var voskModel: Model? = null
-    private var voskRecognizer: Recognizer? = null
-    private var voskSpeechService: SpeechService? = null
-    @Volatile private var modelLoading = false
+    private var speechRecognizer: SpeechRecognizer? = null
     @Volatile private var commandResultHandled = false
     private val commandHandler = Handler(Looper.getMainLooper())
 
@@ -350,9 +344,9 @@ class WakeWordService : Service() {
                 diagnosticHandler.removeCallbacks(diagnosticRunnable)
                 detector?.release()
                 detector = null
-                updateNotification("HEY SOREX detected. Preparing offline commands...")
+                updateNotification("HEY SOREX detected. Preparing speech recognition...")
                 speakAcknowledgement {
-                    if (handlingCommand) startOfflineCommandListening()
+                    if (handlingCommand) startDeviceSpeechRecognition()
                 }
             }
         }
@@ -364,248 +358,202 @@ class WakeWordService : Service() {
         diagnosticHandler.postDelayed(diagnosticRunnable, 3000L)
     }
 
-    private fun startOfflineCommandListening() {
-        if (voskModel != null) {
-            startVoskMicrophoneRecognition()
-            return
-        }
+    private fun startDeviceSpeechRecognition() {
+        commandHandler.post {
+            if (!handlingCommand) return@post
 
-        if (modelLoading) {
-            updateNotification("Preparing the built-in offline speech model...")
-            return
-        }
-
-        modelLoading = true
-        updateNotification("Loading built-in offline English speech model...")
-
-        StorageService.unpack(
-            applicationContext,
-            "model-en-us",
-            "model",
-            { loadedModel ->
-                modelLoading = false
-                if (handlingCommand) {
-                    voskModel = loadedModel
-                    Log.i(TAG, "Bundled Vosk model loaded")
-                    startVoskMicrophoneRecognition()
-                } else {
-                    loadedModel.close()
-                }
-            },
-            { exception ->
-                modelLoading = false
-                Log.e(TAG, "Could not load bundled Vosk model", exception)
-                finishCommand(
-                    "I couldn't load my built-in speech model. " +
-                    "Please install the latest HEY SOREX app again."
-                )
-            }
-        )
-    }
-
-    private fun startVoskMicrophoneRecognition() {
-        val model = voskModel
-        if (model == null) {
-            finishCommand("My offline speech model is not ready.")
-            return
-        }
-
-        try {
+            stopDeviceSpeechRecognition()
             commandResultHandled = false
 
-            val recognizer = Recognizer(model, 16000.0f)
-            val service = SpeechService(recognizer, 16000.0f)
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                commandResultHandled = true
+                finishCommand(
+                    "Speech recognition is not available on this phone."
+                )
+                return@post
+            }
 
-            voskRecognizer = recognizer
-            voskSpeechService = service
+            val onDeviceAvailable =
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
 
-            val voskSegments = mutableListOf<String>()
+            var usingOnDeviceRecognition = false
 
-            fun extractVoskText(hypothesis: String): String {
-                return try {
-                    JSONObject(hypothesis).optString("text").trim()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Could not read Vosk result: $hypothesis", e)
-                    ""
+            val recognizer = try {
+                if (onDeviceAvailable) {
+                    Log.i(TAG, "Using Android on-device speech recognition")
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(this).also {
+                        usingOnDeviceRecognition = true
+                    }
+                } else {
+                    Log.w(
+                        TAG,
+                        "On-device recognition unavailable; using Android system recognizer"
+                    )
+                    SpeechRecognizer.createSpeechRecognizer(this)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Could not create preferred speech recognizer", e)
+                try {
+                    SpeechRecognizer.createSpeechRecognizer(this)
+                } catch (fallbackError: Exception) {
+                    Log.e(TAG, "Could not create Android speech recognizer", fallbackError)
+                    commandResultHandled = true
+                    finishCommand("I couldn't start speech recognition on this phone.")
+                    return@post
                 }
             }
 
-            fun mergeVoskText(first: String, second: String): String {
-                if (first.isBlank()) return second.trim()
-                if (second.isBlank()) return first.trim()
+            speechRecognizer = recognizer
 
-                val a = first.trim().split(Regex("\\s+"))
-                val b = second.trim().split(Regex("\\s+"))
-                fun normal(word: String) =
-                    word.lowercase().trim { !it.isLetterOrDigit() }
-
-                val na = a.map { normal(it) }
-                val nb = b.map { normal(it) }
-
-                if (nb.size >= na.size && nb.take(na.size) == na) return second.trim()
-                if (na.size >= nb.size && na.take(nb.size) == nb) return first.trim()
-
-                val overlapLimit = minOf(na.size, nb.size)
-                var overlap = 0
-                for (size in overlapLimit downTo 1) {
-                    if (na.takeLast(size) == nb.take(size)) {
-                        overlap = size
-                        break
-                    }
-                }
-
-                return (a + b.drop(overlap)).joinToString(" ")
-            }
-
-            fun saveVoskSegment(hypothesis: String) {
-                val segment = extractVoskText(hypothesis)
-                if (segment.isBlank()) return
-
-                val previous = voskSegments.joinToString(" ")
-                voskSegments.clear()
-                voskSegments.add(mergeVoskText(previous, segment))
-                Log.d(TAG, "Vosk speech segment collected: $segment")
-            }
-
-            fun executeCollectedVoskSpeech(emptyMessage: String) {
-                val complete = voskSegments.joinToString(" ").trim()
-                voskSegments.clear()
-
-                if (handlingCommand && !commandResultHandled) {
-                    if (complete.isNotBlank()) {
-                        Log.i(TAG, "Vosk complete command: $complete")
-                        handleVoskHypothesis(JSONObject().put("text", complete).toString())
-                    } else {
-                        finishCommand(emptyMessage)
-                    }
-                }
-            }
-
-            val listener = object : VoskRecognitionListener {
-                override fun onPartialResult(hypothesis: String) {
-                    val partial = try {
-                        JSONObject(hypothesis).optString("partial").trim()
-                    } catch (e: Exception) {
-                        ""
-                    }
-
-                    if (partial.isNotBlank()) {
-                        commandHandler.post {
-                            if (handlingCommand && !commandResultHandled) {
-                                updateNotification("Hearing: $partial")
-                            }
+            recognizer.setRecognitionListener(
+                object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        if (handlingCommand) {
+                            updateNotification("HEY SOREX is listening for your command...")
                         }
                     }
-                }
 
-                override fun onResult(hypothesis: String) {
-                    commandHandler.post {
-                        if (handlingCommand && !commandResultHandled) {
-                            val recognized = extractVoskText(hypothesis)
-                            if (recognized.isNotBlank()) {
-                                Log.i(TAG, "Vosk recognized command: $recognized")
-                                updateNotification("Recognized: $recognized")
-                                handleVoskHypothesis(
-                                    JSONObject().put("text", recognized).toString()
-                                )
-                            }
+                    override fun onBeginningOfSpeech() {
+                        if (handlingCommand) {
+                            updateNotification("Hearing you...")
                         }
                     }
-                }
 
-                override fun onFinalResult(hypothesis: String) {
-                    commandHandler.post {
-                        if (!handlingCommand || commandResultHandled) return@post
+                    override fun onRmsChanged(rmsdB: Float) {}
 
-                        val finalText = extractVoskText(hypothesis)
-                        val collected = voskSegments.joinToString(" ")
-                        voskSegments.clear()
+                    override fun onBufferReceived(buffer: ByteArray?) {}
 
-                        val complete = mergeVoskText(collected, finalText)
-                        if (complete.isNotBlank()) {
-                            Log.i(TAG, "Vosk final command: $complete")
-                            handleVoskHypothesis(
-                                JSONObject().put("text", complete).toString()
-                            )
+                    override fun onEndOfSpeech() {
+                        if (handlingCommand) {
+                            updateNotification("Processing your command...")
+                        }
+                    }
+
+                    override fun onError(error: Int) {
+                        if (!handlingCommand || commandResultHandled) return
+
+                        commandResultHandled = true
+
+                        val message = when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                                "I didn't hear a clear command. Please try again."
+
+                            SpeechRecognizer.ERROR_NETWORK,
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                            SpeechRecognizer.ERROR_SERVER_DISCONNECTED ->
+                                "This phone's speech service needs an internet connection."
+
+                            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                                "English speech recognition is not available. Check the phone's speech language settings."
+
+                            else ->
+                                "Speech recognition stopped. Please try again."
+                        }
+
+                        Log.w(TAG, "Android speech recognition error: $error")
+                        finishCommand(message)
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        if (!handlingCommand || commandResultHandled) return
+
+                        val spoken = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+
+                        if (spoken.isBlank()) {
+                            commandResultHandled = true
+                            finishCommand("I couldn't understand that command. Please try again.")
                         } else {
-                            finishCommand("I didn't hear a command. Say Hey SOREX to try again.")
+                            handleRecognizedSpeech(spoken)
                         }
                     }
-                }
 
-                override fun onError(exception: Exception) {
-                    Log.e(TAG, "Vosk microphone recognition failed", exception)
-                    commandHandler.post {
-                        executeCollectedVoskSpeech(
-                            "I couldn't hear you. Say Hey SOREX to try again."
-                        )
-                    }
-                }
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        if (!handlingCommand || commandResultHandled) return
 
-                override fun onTimeout() {
-                    commandHandler.post {
-                        executeCollectedVoskSpeech(
-                            "I didn't hear a command. Say Hey SOREX to try again."
-                        )
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+
+                        if (partial.isNotBlank()) {
+                            updateNotification("Hearing: $partial")
+                        }
                     }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
                 }
+            )
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
 
-            updateNotification("Listening with built-in offline speech recognition...")
-            if (!service.startListening(listener)) {
-                finishCommand("I couldn't start offline microphone recognition.")
+            updateNotification(
+                if (usingOnDeviceRecognition) {
+                    "Listening with on-device speech recognition..."
+                } else {
+                    "Listening with Android speech recognition..."
+                }
+            )
+
+            try {
+                recognizer.startListening(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Could not start Android speech recognition", e)
+                if (!commandResultHandled) {
+                    commandResultHandled = true
+                    finishCommand("I couldn't start listening. Please try again.")
+                }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Could not start Vosk recognition", e)
-            finishCommand("I couldn't start my built-in offline speech engine.")
         }
     }
 
-    private fun handleVoskHypothesis(hypothesis: String) {
+    private fun handleRecognizedSpeech(spoken: String) {
         if (!handlingCommand || commandResultHandled) return
 
-        val spoken = try {
-            JSONObject(hypothesis).optString("text").trim()
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not read Vosk result: $hypothesis", e)
-            ""
+        val command = spoken.trim()
+        if (command.isBlank()) {
+            commandResultHandled = true
+            finishCommand("I couldn't understand that command. Please try again.")
+            return
         }
-
-        if (spoken.isBlank()) return
 
         commandResultHandled = true
-        Log.i(TAG, "Vosk offline command: $spoken")
-
-        commandHandler.post {
-            if (handlingCommand) {
-                executeOfflineCommand(spoken)
-            }
-        }
+        Log.i(TAG, "Android recognized command: $command")
+        executeOfflineCommand(command)
     }
 
-    private fun stopVoskRecognition() {
-        val service = voskSpeechService
-        voskSpeechService = null
+    private fun stopDeviceSpeechRecognition() {
+        val recognizer = speechRecognizer
+        speechRecognizer = null
 
-        if (service != null) {
+        if (recognizer != null) {
             try {
-                service.cancel()
+                recognizer.cancel()
             } catch (e: Exception) {
-                Log.w(TAG, "Vosk cancel warning", e)
+                Log.w(TAG, "Speech recognizer cancel warning", e)
             }
-            try {
-                service.shutdown()
-            } catch (e: Exception) {
-                Log.w(TAG, "Vosk shutdown warning", e)
-            }
-        }
 
-        val recognizer = voskRecognizer
-        voskRecognizer = null
-        try {
-            recognizer?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Vosk recognizer close warning", e)
+            try {
+                recognizer.destroy()
+            } catch (e: Exception) {
+                Log.w(TAG, "Speech recognizer destroy warning", e)
+            }
         }
     }
 
@@ -939,7 +887,7 @@ class WakeWordService : Service() {
     }
 
     private fun finishCommand(response: String) {
-        stopVoskRecognition()
+        stopDeviceSpeechRecognition()
         updateNotification(response)
 
         val engine = textToSpeech
@@ -1109,10 +1057,7 @@ class WakeWordService : Service() {
         detector = null
         commandHandler.removeCallbacksAndMessages(null)
         handlingCommand = false
-        modelLoading = false
-        stopVoskRecognition()
-        voskModel?.close()
-        voskModel = null
+        stopDeviceSpeechRecognition()
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null
