@@ -69,10 +69,7 @@ class SorexRecognitionService : RecognitionService() {
                     if (isCurrent(listener)) listener.partialResults(partialResults)
                 }
 
-                override fun onEvent(eventType: Int, params: Bundle?) {
-                    if (isCurrent(listener)) listener.event(eventType, params)
-                }
-            })
+})
 
             recognizer.startListening(Intent(recognizerIntent))
         } catch (e: Exception) {

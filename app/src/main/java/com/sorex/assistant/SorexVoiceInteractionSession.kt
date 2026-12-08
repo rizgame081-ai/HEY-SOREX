@@ -16,19 +16,19 @@ class SorexVoiceInteractionSession(
         setUiEnabled(false)
     }
 
-    override fun onShow(args: Bundle, showFlags: Int) {
+    override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
 
         val activityIntent = if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         ) {
-            args.getParcelable(
+            args?.getParcelable(
                 SorexVoiceInteractionService.EXTRA_ACTIVITY_INTENT,
                 Intent::class.java
             )
         } else {
             @Suppress("DEPRECATION")
-            args.getParcelable<Intent>(
+            args?.getParcelable<Intent>(
                 SorexVoiceInteractionService.EXTRA_ACTIVITY_INTENT
             )
         }
