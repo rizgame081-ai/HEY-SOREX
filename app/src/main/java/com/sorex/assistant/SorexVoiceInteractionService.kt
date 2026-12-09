@@ -1,6 +1,5 @@
 package com.sorex.assistant
 
-import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -37,22 +36,28 @@ class SorexVoiceInteractionService : VoiceInteractionService() {
                     )
                 }
 
-                if (activityIntent == null) {
-                    setResultCode(Activity.RESULT_CANCELED)
+                val callbackAction = intent.getStringExtra(
+                    EXTRA_LAUNCH_CALLBACK_ACTION
+                )
+
+                if (activityIntent == null || callbackAction.isNullOrBlank()) {
+                    sendLaunchResult(context, callbackAction, false)
                     return
                 }
 
                 val sessionArgs = Bundle().apply {
                     putParcelable(EXTRA_ACTIVITY_INTENT, activityIntent)
+                    putString(EXTRA_LAUNCH_CALLBACK_ACTION, callbackAction)
                 }
 
                 try {
+                    // Do not report success here. showSession() is asynchronous.
+                    // The session reports the result after startVoiceActivity().
                     showSession(sessionArgs, 0)
-                    setResultCode(Activity.RESULT_OK)
                     Log.i(TAG, "Voice activity session requested.")
                 } catch (e: Exception) {
                     Log.e(TAG, "Could not show voice session", e)
-                    setResultCode(Activity.RESULT_CANCELED)
+                    sendLaunchResult(context, callbackAction, false)
                 }
             }
         }
@@ -103,6 +108,27 @@ class SorexVoiceInteractionService : VoiceInteractionService() {
         const val EXTRA_ACTIVITY_INTENT =
             "com.sorex.assistant.EXTRA_VOICE_ACTIVITY_INTENT"
 
+        const val EXTRA_LAUNCH_CALLBACK_ACTION =
+            "com.sorex.assistant.EXTRA_LAUNCH_CALLBACK_ACTION"
+
+        const val EXTRA_LAUNCH_SUCCESS =
+            "com.sorex.assistant.EXTRA_LAUNCH_SUCCESS"
+
         private const val TAG = "SOREX_VOICE"
+
+        internal fun sendLaunchResult(
+            context: Context,
+            callbackAction: String?,
+            success: Boolean
+        ) {
+            if (callbackAction.isNullOrBlank()) return
+
+            val result = Intent(callbackAction).apply {
+                setPackage(context.packageName)
+                putExtra(EXTRA_LAUNCH_SUCCESS, success)
+            }
+
+            context.sendBroadcast(result)
+        }
     }
 }

@@ -30,7 +30,7 @@ object ReminderScheduler {
     )
 
     fun create(context: Context, rawCommand: String): String {
-        val command = normalize(rawCommand)
+        val command = canonicalizeReminder(rawCommand)
         val parts = command.split(Regex("\\s+to\\s+"), limit = 2)
 
         if (!command.startsWith("remind me") ||
@@ -456,6 +456,113 @@ object ReminderScheduler {
         } else if (hour !in 0..23) return null
 
         return hour to minute
+    }
+
+    private fun canonicalizeReminder(raw: String): String {
+        var command = normalize(raw)
+            .replace("’", "'")
+            .replace("don't", "dont")
+            .replace("don t", "dont")
+
+        // Preserve relative time after "I need you to remind me".
+        val reminderTimeLeadIn = Regex("""^i need you to remind me\s+(in|after)\s+""")
+        val reminderTimeMatch = reminderTimeLeadIn.find(command)
+        if (reminderTimeMatch != null) {
+            command = reminderTimeLeadIn.replaceFirst(
+                command,
+                "remind me ${reminderTimeMatch.groupValues[1]} "
+            )
+        }
+
+        // Convert common natural-language reminder introductions.
+        val leadIns = listOf(
+            Regex("""^i need you to remind me(?:\s+to)?\s+"""),
+            Regex("""^(?:dont) let me forget to\s+"""),
+            Regex("""^remember to\s+"""),
+            Regex("""^i need a reminder to\s+"""),
+            Regex("""^set a reminder to\s+"""),
+            Regex("""^reminder to\s+""")
+        )
+
+        for (pattern in leadIns) {
+            if (pattern.containsMatchIn(command)) {
+                command = pattern.replaceFirst(command, "remind me to ")
+                break
+            }
+        }
+
+        // Accept the time at the end:
+        // "remind me to call Mum in ten minutes".
+        val suffixPattern = Regex(
+            """^remind me to (.+?)\s+(?:in|after)\s+([a-z0-9]+(?:\s+[a-z0-9]+)?)\s+(seconds?|minutes?|hours?|days?)$"""
+        )
+        val suffixMatch = suffixPattern.matchEntire(command)
+
+        if (suffixMatch != null) {
+            val task = suffixMatch.groupValues[1].trim()
+            val amount = spokenNumber(suffixMatch.groupValues[2])
+            val unit = suffixMatch.groupValues[3]
+
+            if (task.isNotBlank() && amount != null) {
+                return "remind me in $amount $unit to $task"
+            }
+        }
+
+        // Accept "after ten minutes" as well as "in ten minutes".
+        val leadTimePattern = Regex(
+            """^remind me (?:in|after)\s+([a-z0-9]+(?:\s+[a-z0-9]+)?)\s+(seconds?|minutes?|hours?|days?)\s+to\s+(.+)$"""
+        )
+        val leadTimeMatch = leadTimePattern.matchEntire(command)
+
+        if (leadTimeMatch != null) {
+            val amount = spokenNumber(leadTimeMatch.groupValues[1])
+            val unit = leadTimeMatch.groupValues[2]
+            val task = leadTimeMatch.groupValues[3].trim()
+
+            if (amount != null && task.isNotBlank()) {
+                return "remind me in $amount $unit to $task"
+            }
+        }
+
+        return command
+    }
+
+    private fun spokenNumber(value: String): Int? {
+        value.toIntOrNull()?.let {
+            return if (it in 1..999) it else null
+        }
+
+        val smallNumbers = mapOf(
+            "a" to 1, "an" to 1,
+            "one" to 1, "two" to 2, "three" to 3,
+            "four" to 4, "five" to 5, "six" to 6,
+            "seven" to 7, "eight" to 8, "nine" to 9,
+            "ten" to 10, "eleven" to 11, "twelve" to 12,
+            "thirteen" to 13, "fourteen" to 14, "fifteen" to 15,
+            "sixteen" to 16, "seventeen" to 17, "eighteen" to 18,
+            "nineteen" to 19
+        )
+
+        val tens = mapOf(
+            "twenty" to 20, "thirty" to 30,
+            "forty" to 40, "fifty" to 50,
+            "sixty" to 60
+        )
+
+        val words = value.trim().split(Regex("""\s+"""))
+
+        if (words.size == 1) {
+            return smallNumbers[words[0]] ?: tens[words[0]]
+        }
+
+        if (words.size == 2) {
+            val base = tens[words[0]] ?: return null
+            val extra = smallNumbers[words[1]] ?: return null
+            if (extra !in 1..9) return null
+            return base + extra
+        }
+
+        return null
     }
 
     private fun normalize(value: String): String {

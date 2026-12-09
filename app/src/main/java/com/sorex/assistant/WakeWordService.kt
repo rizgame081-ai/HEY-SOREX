@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.IntentFilter
 import android.service.voice.VoiceInteractionService
 
 import android.app.PendingIntent
@@ -679,7 +680,7 @@ class WakeWordService : Service() {
         // create reminders/alarms, or interpret money-transfer requests.
         val sensitiveCommand =
             firstNormalized.startsWith("call ") ||
-            firstNormalized.startsWith("remind me") ||
+            isReminderRequest(firstNormalized) ||
             firstNormalized.startsWith("set alarm") ||
             firstNormalized.startsWith("wake me up") ||
             firstNormalized.contains("transfer money") ||
@@ -748,54 +749,128 @@ class WakeWordService : Service() {
             assistantComponent
         )
 
-        if (assistantIsActive) {
-            val bridgeIntent = Intent(
-                SorexVoiceInteractionService.ACTION_LAUNCH_ACTIVITY
-            ).apply {
-                setPackage(packageName)
-                putExtra(
-                    SorexVoiceInteractionService.EXTRA_ACTIVITY_INTENT,
-                    launchIntent
-                )
+        if (!assistantIsActive) {
+            try {
+                startActivity(launchIntent)
+                finishCommand(successMessage)
+            } catch (e: Exception) {
+                Log.e(TAG, "Activity launch failed", e)
+                finishCommand(failureMessage)
             }
-
-            sendOrderedBroadcast(
-                bridgeIntent,
-                null,
-                object : BroadcastReceiver() {
-                    override fun onReceive(
-                        context: Context?,
-                        intent: Intent?
-                    ) {
-                        if (resultCode == Activity.RESULT_OK) {
-                            finishCommand(successMessage)
-                            return
-                        }
-
-                        try {
-                            startActivity(launchIntent)
-                            finishCommand(successMessage)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Activity launch failed", e)
-                            finishCommand(failureMessage)
-                        }
-                    }
-                },
-                commandHandler,
-                Activity.RESULT_CANCELED,
-                null,
-                null
-            )
             return
         }
 
-        try {
-            startActivity(launchIntent)
-            finishCommand(successMessage)
-        } catch (e: Exception) {
-            Log.e(TAG, "Activity launch failed", e)
-            finishCommand(failureMessage)
+        val callbackAction =
+            "$packageName.ACTION_VOICE_ACTIVITY_RESULT.${System.nanoTime()}"
+
+        var callbackReceiver: BroadcastReceiver? = null
+        var timeoutRunnable: Runnable? = null
+        var callbackFinished = false
+
+        val completeBridge: (Boolean) -> Unit = { launched ->
+            if (!callbackFinished) {
+                callbackFinished = true
+
+                timeoutRunnable?.let {
+                    commandHandler.removeCallbacks(it)
+                }
+
+                callbackReceiver?.let { receiver ->
+                    try {
+                        unregisterReceiver(receiver)
+                    } catch (e: IllegalArgumentException) {
+                        Log.w(TAG, "Voice launch callback was already unregistered.")
+                    }
+                }
+
+                if (launched) {
+                    finishCommand(successMessage)
+                } else {
+                    // The voice session did not confirm the launch. Try the
+                    // ordinary Android launch path instead of claiming success.
+                    try {
+                        startActivity(launchIntent)
+                        finishCommand(successMessage)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Voice launch and fallback both failed", e)
+                        finishCommand(failureMessage)
+                    }
+                }
+            }
         }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != callbackAction) return
+
+                val launched = intent.getBooleanExtra(
+                    SorexVoiceInteractionService.EXTRA_LAUNCH_SUCCESS,
+                    false
+                )
+                completeBridge(launched)
+            }
+        }
+
+        callbackReceiver = receiver
+
+        try {
+            val filter = IntentFilter(callbackAction)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(
+                    receiver,
+                    filter,
+                    Context.RECEIVER_NOT_EXPORTED
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(receiver, filter)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not register voice launch callback", e)
+            completeBridge(false)
+            return
+        }
+
+        val timeout = Runnable {
+            Log.w(TAG, "Voice activity launch timed out; trying fallback.")
+            completeBridge(false)
+        }
+        timeoutRunnable = timeout
+        commandHandler.postDelayed(timeout, 5000L)
+
+        val bridgeIntent = Intent(
+            SorexVoiceInteractionService.ACTION_LAUNCH_ACTIVITY
+        ).apply {
+            setPackage(packageName)
+            putExtra(
+                SorexVoiceInteractionService.EXTRA_ACTIVITY_INTENT,
+                launchIntent
+            )
+            putExtra(
+                SorexVoiceInteractionService.EXTRA_LAUNCH_CALLBACK_ACTION,
+                callbackAction
+            )
+        }
+
+        try {
+            sendBroadcast(bridgeIntent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not request voice activity launch", e)
+            completeBridge(false)
+        }
+    }
+
+    private fun isReminderRequest(value: String): Boolean {
+        val command = normalizeCommand(value)
+
+        return command.startsWith("remind me") ||
+            command.startsWith("remember to ") ||
+            command.startsWith("don t let me forget to ") ||
+            command.startsWith("dont let me forget to ") ||
+            command.startsWith("i need a reminder to ") ||
+            command.startsWith("set a reminder to ") ||
+            command.startsWith("i need you to remind me")
     }
 
     private fun executeOfflineCommand(raw: String) {
@@ -827,7 +902,7 @@ class WakeWordService : Service() {
                     finishCommand(ReminderScheduler.openExactAlarmSettings(this))
                 }
 
-                command.startsWith("remind me") -> {
+                isReminderRequest(command) -> {
                     finishCommand(ReminderScheduler.create(this, command))
                 }
 
