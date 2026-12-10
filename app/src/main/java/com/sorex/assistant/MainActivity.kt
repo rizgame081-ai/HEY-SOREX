@@ -93,10 +93,21 @@ fun SorexApp() {
         listening.value = true
     }
 
-    val contactsPermission = rememberLauncherForActivityResult(
+    val phoneStatePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
         startListening()
+    }
+
+    val contactsPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        if (context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+            PackageManager.PERMISSION_GRANTED) {
+            phoneStatePermission.launch(Manifest.permission.READ_PHONE_STATE)
+        } else {
+            startListening()
+        }
     }
 
     val callPermission = rememberLauncherForActivityResult(
@@ -107,6 +118,11 @@ fun SorexApp() {
             PackageManager.PERMISSION_GRANTED
         ) {
             contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+        } else if (granted &&
+            context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            phoneStatePermission.launch(Manifest.permission.READ_PHONE_STATE)
         } else {
             startListening()
         }
@@ -124,6 +140,10 @@ fun SorexApp() {
                 context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
                     PackageManager.PERMISSION_GRANTED ->
                     contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+
+                context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    phoneStatePermission.launch(Manifest.permission.READ_PHONE_STATE)
 
                 else -> startListening()
             }
@@ -146,6 +166,10 @@ fun SorexApp() {
                 context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
                     PackageManager.PERMISSION_GRANTED ->
                     contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+
+                context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+                    PackageManager.PERMISSION_GRANTED ->
+                    phoneStatePermission.launch(Manifest.permission.READ_PHONE_STATE)
 
                 else -> startListening()
             }

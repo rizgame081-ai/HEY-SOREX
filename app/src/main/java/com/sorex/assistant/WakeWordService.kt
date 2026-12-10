@@ -65,6 +65,8 @@ import com.openwakeword.OpenWakeWord
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyManager
 
 class WakeWordService : Service() {
 
@@ -85,6 +87,96 @@ class WakeWordService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile private var commandResultHandled = false
     private val commandHandler = Handler(Looper.getMainLooper())
+
+    @Volatile private var waitingForCallEnd = false
+    @Volatile private var callWasActive = false
+    private var callTelephonyManager: TelephonyManager? = null
+    private var callStateListener: PhoneStateListener? = null
+    private var callStartTimeout: Runnable? = null
+
+    private fun startCallStateMonitoring() {
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+            PackageManager.PERMISSION_GRANTED) {
+            Log.w(TAG, "Phone state permission missing")
+            return
+        }
+
+        stopCallStateMonitoring(false)
+        waitingForCallEnd = true
+        callWasActive = false
+
+        val manager = getSystemService(Context.TELEPHONY_SERVICE)
+            as TelephonyManager
+
+        val listener = object : PhoneStateListener() {
+            override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                super.onCallStateChanged(state, phoneNumber)
+
+                when (state) {
+                    TelephonyManager.CALL_STATE_OFFHOOK,
+                    TelephonyManager.CALL_STATE_RINGING -> {
+                        callWasActive = true
+                        Log.i(TAG, "Call active; wake listener paused")
+                    }
+
+                    TelephonyManager.CALL_STATE_IDLE -> {
+                        if (callWasActive) {
+                            Log.i(TAG, "Call ended; resuming wake listener")
+                            stopCallStateMonitoring(false)
+                            commandHandler.postDelayed({
+                                if (!handlingCommand && !waitingForCallEnd) {
+                                    startWakeWordDetector()
+                                }
+                            }, 1200L)
+                        }
+                    }
+                }
+            }
+        }
+
+        callTelephonyManager = manager
+        callStateListener = listener
+
+        try {
+            manager.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+
+            val timeout = Runnable {
+                if (waitingForCallEnd && !callWasActive) {
+                    Log.w(TAG, "Call did not connect; restoring wake listener")
+                    stopCallStateMonitoring(false)
+                    if (!handlingCommand) startWakeWordDetector()
+                }
+            }
+
+            callStartTimeout = timeout
+            commandHandler.postDelayed(timeout, 120000L)
+        } catch (e: Exception) {
+            Log.e(TAG, "Call-state monitoring failed", e)
+            stopCallStateMonitoring(false)
+        }
+    }
+
+    private fun stopCallStateMonitoring(resume: Boolean) {
+        callStartTimeout?.let { commandHandler.removeCallbacks(it) }
+        callStartTimeout = null
+
+        try {
+            val manager = callTelephonyManager
+            val listener = callStateListener
+            if (manager != null && listener != null) {
+                manager.listen(listener, PhoneStateListener.LISTEN_NONE)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Call listener cleanup warning", e)
+        }
+
+        callTelephonyManager = null
+        callStateListener = null
+        waitingForCallEnd = false
+        callWasActive = false
+
+        if (resume && !handlingCommand) startWakeWordDetector()
+    }
 
     private fun applyPreferredVoice(engine: TextToSpeech) {
         val gender = getSharedPreferences("sorex_preferences", MODE_PRIVATE)
@@ -681,8 +773,7 @@ class WakeWordService : Service() {
         val sensitiveCommand =
             firstNormalized.startsWith("call ") ||
             isReminderRequest(firstNormalized) ||
-            firstNormalized.startsWith("set alarm") ||
-            firstNormalized.startsWith("wake me up") ||
+            isAlarmRequest(firstNormalized) ||
             firstNormalized.contains("transfer money") ||
             firstNormalized.contains("send money") ||
             firstNormalized.contains("make a transfer")
@@ -720,6 +811,17 @@ class WakeWordService : Service() {
         successMessage: String,
         failureMessage: String
     ) {
+        if (activityIntent.action == Intent.ACTION_CALL) {
+            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+                PackageManager.PERMISSION_GRANTED) {
+                finishCommand(
+                    "Please grant Phone state permission so I can listen again after your call."
+                )
+                return
+            }
+            startCallStateMonitoring()
+        }
+
         val launchIntent = Intent(activityIntent).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -873,6 +975,16 @@ class WakeWordService : Service() {
             command.startsWith("i need you to remind me")
     }
 
+    private fun isAlarmRequest(value: String): Boolean {
+        val command = normalizeCommand(value)
+
+        return command.startsWith("set alarm") ||
+            command.startsWith("set an alarm") ||
+            command.startsWith("create alarm") ||
+            command.startsWith("create an alarm") ||
+            command.startsWith("wake me up")
+    }
+
     private fun executeOfflineCommand(raw: String) {
         val command = normalizeCommand(raw)
         if (command.isBlank()) {
@@ -1021,13 +1133,13 @@ class WakeWordService : Service() {
                     finishCommand("Media volume unmuted.")
                 }
 
-                command.startsWith("set alarm") || command.startsWith("wake me up") -> {
+                isAlarmRequest(command) -> {
                     val match = Regex(
                         """(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"""
                     ).find(command)
 
                     if (match == null) {
-                        finishCommand("Please say the alarm time, for example, set alarm for 7:30 AM.")
+                        finishCommand("Please say the alarm time, for example, set an alarm for 7:30 AM.")
                     } else {
                         var hour = match.groupValues[1].toInt()
                         val minute = match.groupValues[2].ifBlank { "0" }.toInt()
@@ -1308,12 +1420,18 @@ class WakeWordService : Service() {
         stopDeviceSpeechRecognition()
         updateNotification(response)
 
+        fun completeResponse() {
+            handlingCommand = false
+            if (!waitingForCallEnd) {
+                startWakeWordDetector()
+            } else {
+                Log.i(TAG, "Wake listener remains paused until call ends")
+            }
+        }
+
         val engine = textToSpeech
         if (engine == null || !ttsReady) {
-            commandHandler.postDelayed({
-                handlingCommand = false
-                startWakeWordDetector()
-            }, 1500L)
+            commandHandler.postDelayed({ completeResponse() }, 1500L)
             return
         }
 
@@ -1323,18 +1441,12 @@ class WakeWordService : Service() {
                 override fun onStart(utteranceId: String?) {}
 
                 override fun onDone(utteranceId: String?) {
-                    commandHandler.post {
-                        handlingCommand = false
-                        startWakeWordDetector()
-                    }
+                    commandHandler.post { completeResponse() }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    commandHandler.post {
-                        handlingCommand = false
-                        startWakeWordDetector()
-                    }
+                    commandHandler.post { completeResponse() }
                 }
             }
         )
@@ -1347,10 +1459,7 @@ class WakeWordService : Service() {
         )
 
         if (result == TextToSpeech.ERROR) {
-            commandHandler.postDelayed({
-                handlingCommand = false
-                startWakeWordDetector()
-            }, 1500L)
+            commandHandler.postDelayed({ completeResponse() }, 1500L)
         }
     }
 
@@ -1471,6 +1580,7 @@ class WakeWordService : Service() {
     }
 
     override fun onDestroy() {
+        stopCallStateMonitoring(false)
         diagnosticHandler.removeCallbacks(diagnosticRunnable)
         detector?.release()
         detector = null
