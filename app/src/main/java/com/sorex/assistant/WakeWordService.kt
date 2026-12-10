@@ -87,10 +87,6 @@ class WakeWordService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile private var commandResultHandled = false
     private val commandHandler = Handler(Looper.getMainLooper())
-    private var pendingConfirmationAction: (() -> Unit)? = null
-    private var pendingCallName: String? = null
-    private var pendingCallNumber: String? = null
-    private var pendingCallSim: android.telecom.PhoneAccountHandle? = null
 
     @Volatile private var waitingForCallEnd = false
     @Volatile private var callWasActive = false
@@ -669,93 +665,6 @@ class WakeWordService : Service() {
 
         commandResultHandled = true
         Log.i(TAG, "Android recognized command: $command")
-
-        if (pendingCallName != null && pendingCallNumber != null &&
-            pendingCallSim == null) {
-            val choice = normalizeCommand(command)
-            val index = when (choice) {
-                "sim 1", "sim one", "one", "first sim" -> 0
-                "sim 2", "sim two", "two", "second sim" -> 1
-                "cancel", "no", "stop" -> -1
-                else -> -2
-            }
-
-            if (index == -1) {
-                pendingCallName = null
-                pendingCallNumber = null
-                finishCommand("Okay. I cancelled the call.")
-                return
-            }
-
-            if (index < 0) {
-                finishCommand("Please say SIM 1 or SIM 2, or cancel.")
-                return
-            }
-
-            try {
-                val telecom = getSystemService(android.telecom.TelecomManager::class.java)
-                val accounts = telecom.callCapablePhoneAccounts
-                if (accounts.size <= index) {
-                    pendingCallName = null
-                    pendingCallNumber = null
-                    finishCommand("I couldn't find that SIM account.")
-                    return
-                }
-
-                pendingCallSim = accounts[index]
-                val name = pendingCallName!!
-                val number = pendingCallNumber!!
-                val sim = index + 1
-
-                pendingConfirmationAction = {
-                    val intent = Intent(
-                        Intent.ACTION_CALL,
-                        Uri.fromParts("tel", number, null)
-                    ).apply {
-                        putExtra(
-                            android.telecom.TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE,
-                            pendingCallSim
-                        )
-                    }
-                    pendingCallName = null
-                    pendingCallNumber = null
-                    pendingCallSim = null
-                    launchActivityWithAssistant(
-                        intent,
-                        "Calling $name using SIM $sim.",
-                        "I couldn't place the call. Your phone may require manual SIM selection."
-                    )
-                }
-                finishCommand("Confirm: call $name using SIM $sim? Say yes or no.")
-            } catch (e: Exception) {
-                Log.e(TAG, "SIM selection failed", e)
-                pendingCallName = null
-                pendingCallNumber = null
-                pendingCallSim = null
-                finishCommand("I couldn't select that SIM.")
-            }
-            return
-        }
-
-        val action = pendingConfirmationAction
-        if (action != null) {
-            when (normalizeCommand(command)) {
-                "yes", "yes please", "confirm", "go ahead", "proceed" -> {
-                    pendingConfirmationAction = null
-                    action.invoke()
-                }
-                "no", "no thanks", "cancel", "stop" -> {
-                    pendingConfirmationAction = null
-                    pendingCallName = null
-                    pendingCallNumber = null
-                    pendingCallSim = null
-                    finishCommand("Okay. Cancelled.")
-                }
-                else -> finishCommand("Please say yes to confirm or no to cancel.")
-            }
-            return
-        }
-
         executeOfflineCommand(command)
     }
 
@@ -1151,88 +1060,6 @@ class WakeWordService : Service() {
                     }
                 }
 
-                command.startsWith("whatsapp message to ") ||
-                    command.startsWith("message on whatsapp to ") -> {
-                    val parsed = Regex(
-                        "^.*?to (.+?) saying (.+)$"
-                    ).find(command)
-
-                    if (parsed == null) {
-                        finishCommand("Say: WhatsApp message to John saying hello.")
-                    } else {
-                        val target = parsed.groupValues[1].trim()
-                        val message = parsed.groupValues[2].trim()
-                        val compact = target.replace(Regex("[^+0-9]"), "")
-                        val isNumber = Regex("^\\+?\\d{7,15}$").matches(compact)
-
-                        var contact: Pair<String, String>? =
-                            if (isNumber) target to compact else null
-
-                        if (!isNumber &&
-                            checkSelfPermission(Manifest.permission.READ_CONTACTS) ==
-                            PackageManager.PERMISSION_GRANTED) {
-                            val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI
-                                .buildUpon().appendPath(target).build()
-                            contentResolver.query(
-                                uri,
-                                arrayOf(
-                                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                                    ContactsContract.CommonDataKinds.Phone.NUMBER
-                                ),
-                                null, null, null
-                            )?.use { cursor ->
-                                if (cursor.moveToFirst()) {
-                                    val ni = cursor.getColumnIndexOrThrow(
-                                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
-                                    )
-                                    val pi = cursor.getColumnIndexOrThrow(
-                                        ContactsContract.CommonDataKinds.Phone.NUMBER
-                                    )
-                                    val name = cursor.getString(ni) ?: target
-                                    val phone = cursor.getString(pi) ?: ""
-                                    if (phone.isNotBlank()) contact = name to phone
-                                }
-                            }
-                        }
-
-                        if (contact == null) {
-                            finishCommand("I couldn't find that contact. Check the saved name and Contacts permission.")
-                        } else {
-                            val recipient = contact!!
-                            val digits = recipient.second.replace(Regex("[^0-9]"), "")
-                            val uri = Uri.parse(
-                                "https://wa.me/$digits?text=${Uri.encode(message)}"
-                            )
-
-                            pendingConfirmationAction = {
-                                val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
-                                val installed = packages.firstOrNull {
-                                    try {
-                                        packageManager.getPackageInfo(it, 0)
-                                        true
-                                    } catch (_: Exception) {
-                                        false
-                                    }
-                                }
-                                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    if (installed != null) setPackage(installed)
-                                }
-                                launchActivityWithAssistant(
-                                    intent,
-                                    "WhatsApp is open. Review the message and press Send yourself.",
-                                    "I couldn't open WhatsApp."
-                                )
-                            }
-
-                            finishCommand(
-                                "I found ${recipient.first}. The message is: $message. " +
-                                "Say yes to open WhatsApp or no to cancel. You will press Send yourself."
-                            )
-                        }
-                    }
-                }
-
                 command.contains("transfer money") ||
                     command.contains("send money") ||
                     command.contains("make a transfer") -> {
@@ -1558,19 +1385,15 @@ class WakeWordService : Service() {
                         }
 
                     val phoneNumber = resolvedContact.second
-                    if (checkSelfPermission(Manifest.permission.CALL_PHONE) !=
-                        PackageManager.PERMISSION_GRANTED ||
-                        checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
-                        PackageManager.PERMISSION_GRANTED) {
-                        finishCommand("Please grant Phone and Phone state permissions first.")
-                        return
-                    }
+                    val callIntent = Intent(
+                        Intent.ACTION_CALL,
+                        Uri.fromParts("tel", phoneNumber, null)
+                    )
 
-                    pendingCallName = resolvedContact.first
-                    pendingCallNumber = phoneNumber
-                    pendingCallSim = null
-                    finishCommand(
-                        "I found ${resolvedContact.first}. Would you like to use SIM 1 or SIM 2?"
+                    launchActivityWithAssistant(
+                        callIntent,
+                        "Calling ${resolvedContact.first}.",
+                        "I couldn't start the call to ${resolvedContact.first}."
                     )
                 }
 
