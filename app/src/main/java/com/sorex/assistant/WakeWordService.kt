@@ -284,7 +284,7 @@ class WakeWordService : Service() {
         )
 
         val result = engine.speak(
-            "Yes, I'm listening. How can I help you?",
+            "Hey, I'm active.",
             TextToSpeech.QUEUE_FLUSH,
             null,
             "sorex_wake_ack"
@@ -481,9 +481,9 @@ class WakeWordService : Service() {
                 diagnosticHandler.removeCallbacks(diagnosticRunnable)
                 detector?.release()
                 detector = null
-                updateNotification("HEY SOREX detected. Preparing speech recognition...")
+                updateNotification("HEY SOREX detected. Opening your default assistant...")
                 speakAcknowledgement {
-                    if (handlingCommand) startDeviceSpeechRecognition()
+                    if (handlingCommand) launchDefaultAssistant()
                 }
             }
         }
@@ -493,6 +493,25 @@ class WakeWordService : Service() {
         lastDiagnostic = null
         diagnosticHandler.removeCallbacks(diagnosticRunnable)
         diagnosticHandler.postDelayed(diagnosticRunnable, 3000L)
+    }
+
+    private fun launchDefaultAssistant() {
+        if (!handlingCommand) return
+
+        try {
+            val assistantIntent = Intent(Intent.ACTION_ASSIST).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(assistantIntent)
+            Log.i(TAG, "Requested Android default assistant handoff")
+            updateNotification("Default assistant opened. HEY SOREX wake listener paused.")
+            handlingCommand = false
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not open Android default assistant", e)
+            updateNotification("Could not open default assistant. Resuming HEY SOREX.")
+            handlingCommand = false
+            startWakeWordDetector()
+        }
     }
 
     private fun startDeviceSpeechRecognition() {
