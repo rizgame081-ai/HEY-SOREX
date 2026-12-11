@@ -93,6 +93,14 @@ class WakeWordService : Service() {
     private var callTelephonyManager: TelephonyManager? = null
     private var callStateListener: PhoneStateListener? = null
     private var callStartTimeout: Runnable? = null
+    private var pendingCall: Pair<String, String>? = null
+    private var transferStep = 0
+    private var selectedBankName = ""
+    private var selectedBankIntent: Intent? = null
+    private var transferRecipient = ""
+    private var transferAccount = ""
+    private var transferBank = ""
+    private var transferAmount = ""
 
     private fun startCallStateMonitoring() {
         if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
@@ -812,14 +820,12 @@ class WakeWordService : Service() {
         failureMessage: String
     ) {
         if (activityIntent.action == Intent.ACTION_CALL) {
-            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) ==
                 PackageManager.PERMISSION_GRANTED) {
-                finishCommand(
-                    "Please grant Phone state permission so I can listen again after your call."
-                )
-                return
+                startCallStateMonitoring()
+            } else {
+                Log.w(TAG, "Phone state permission missing; call monitoring unavailable")
             }
-            startCallStateMonitoring()
         }
 
         val launchIntent = Intent(activityIntent).apply {
@@ -991,6 +997,7 @@ class WakeWordService : Service() {
             finishCommand("I didn't hear a command.")
             return
         }
+        if (handlePendingVoiceFlow(command)) return
 
         try {
             when {
@@ -1063,10 +1070,11 @@ class WakeWordService : Service() {
                 command.contains("transfer money") ||
                     command.contains("send money") ||
                     command.contains("make a transfer") -> {
+                    clearTransferDraft()
+                    transferStep = 1
                     finishCommand(
-                        "I can help you open your bank app. Say open bank app followed by its name. " +
-                        "Enter the recipient, amount, PIN and OTP yourself inside your bank app. " +
-                        "Check the details and approve the transfer yourself."
+                        "Which installed banking app should I open? Say its name, for example OPay, PalmPay, Moniepoint, GTBank or Access Bank. " +
+                        "I will only prepare the details and open the app. You must enter your PIN or OTP and approve the transfer yourself."
                     )
                 }
 
@@ -1145,7 +1153,8 @@ class WakeWordService : Service() {
                         val minute = match.groupValues[2].ifBlank { "0" }.toInt()
                         val meridiem = match.groupValues[3]
 
-                        if (hour !in 1..12 || minute !in 0..59) {
+                        val validHour = if (meridiem.isNotBlank()) hour in 1..12 else hour in 0..23
+                        if (!validHour || minute !in 0..59) {
                             finishCommand("That alarm time is not valid.")
                         } else {
                             if (meridiem == "pm" && hour < 12) hour += 12
@@ -1389,11 +1398,9 @@ class WakeWordService : Service() {
                         Intent.ACTION_CALL,
                         Uri.fromParts("tel", phoneNumber, null)
                     )
-
-                    launchActivityWithAssistant(
-                        callIntent,
-                        "Calling ${resolvedContact.first}.",
-                        "I couldn't start the call to ${resolvedContact.first}."
+                    pendingCall = resolvedContact
+                    finishCommand(
+                        "I found ${resolvedContact.first}. Do you want me to call this contact now? Say yes to call, or no to cancel."
                     )
                 }
 
@@ -1416,6 +1423,95 @@ class WakeWordService : Service() {
         }
     }
 
+    private fun clearTransferDraft() {
+        transferStep = 0
+        selectedBankName = ""
+        selectedBankIntent = null
+        transferRecipient = ""
+        transferAccount = ""
+        transferBank = ""
+        transferAmount = ""
+    }
+
+    private fun handlePendingVoiceFlow(command: String): Boolean {
+        if (command in setOf("cancel", "cancel transfer", "stop", "no cancel")) {
+            val hadCall = pendingCall != null
+            pendingCall = null
+            val hadTransfer = transferStep != 0
+            clearTransferDraft()
+            if (hadCall || hadTransfer) {
+                finishCommand(if (hadCall) "Call cancelled." else "Transfer preparation cancelled.")
+                return true
+            }
+        }
+        val call = pendingCall
+        if (call != null) {
+            when (command) {
+                "yes", "yes call", "call now", "confirm" -> {
+                    pendingCall = null
+                    val callIntent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", call.second, null))
+                    launchActivityWithAssistant(callIntent, "Calling ${call.first}.", "I couldn't start the call to ${call.first}.")
+                }
+                "no", "no call", "don't call", "do not call" -> {
+                    pendingCall = null
+                    finishCommand("Call cancelled.")
+                }
+                else -> finishCommand("Please say yes to call ${call.first}, or no to cancel.")
+            }
+            return true
+        }
+        if (transferStep == 0) return false
+        when (transferStep) {
+            1 -> {
+                val launcherIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+                val apps = packageManager.queryIntentActivities(launcherIntent, 0)
+                val match = apps.firstOrNull { it.loadLabel(packageManager).toString().equals(command, true) }
+                    ?: apps.firstOrNull { it.loadLabel(packageManager).toString().startsWith(command, true) }
+                    ?: apps.firstOrNull { it.loadLabel(packageManager).toString().contains(command, true) }
+                val info = match?.activityInfo
+                if (info == null) {
+                    finishCommand("I couldn't find that installed app. Say its launcher name, or say cancel.")
+                } else {
+                    selectedBankName = info.loadLabel(packageManager).toString()
+                    selectedBankIntent = Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        setClassName(info.packageName, info.name)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    transferStep = 2
+                    finishCommand("Using $selectedBankName. Say the recipient's name.")
+                }
+            }
+            2 -> { transferRecipient = command; transferStep = 3; finishCommand("Say the recipient's ten digit account number.") }
+            3 -> {
+                val digits = command.filter { it.isDigit() }
+                if (digits.length != 10) finishCommand("That account number must contain exactly ten digits. Say it again, or say cancel.")
+                else { transferAccount = digits; transferStep = 4; finishCommand("Say the recipient's bank name.") }
+            }
+            4 -> { transferBank = command; transferStep = 5; finishCommand("Say the amount to transfer in naira, using digits.") }
+            5 -> {
+                val amountText = command.replace(",", "").replace("₦", "").replace("naira", "").trim()
+                val amountValue = amountText.toBigDecimalOrNull()
+                val validAmount = Regex("^\\d+(?:\\.\\d{1,2})?$").matches(amountText)
+                if (!validAmount || amountValue == null || amountValue <= java.math.BigDecimal.ZERO)
+                    finishCommand("Say a valid positive amount using digits, for example 2500. Say cancel to stop.")
+                else {
+                    transferAmount = amountText; transferStep = 6
+                    finishCommand("Review: app $selectedBankName; recipient $transferRecipient; account $transferAccount; bank $transferBank; amount $transferAmount naira. Say yes to open the app or no to cancel. I will not enter credentials or approve a transfer.")
+                }
+            }
+            6 -> when (command) {
+                "yes", "yes open", "open app", "confirm" -> {
+                    val intent = selectedBankIntent; val bankName = selectedBankName; clearTransferDraft()
+                    if (intent != null) launchActivityWithAssistant(intent, "Opening $bankName. Check all transfer details yourself. Enter your PIN or OTP privately and approve only inside your banking app.", "I couldn't open $bankName.")
+                    else finishCommand("The selected banking app is unavailable. Please start again.")
+                }
+                "no", "cancel", "no open" -> { clearTransferDraft(); finishCommand("Transfer preparation cancelled. No money was sent.") }
+                else -> finishCommand("Say yes to open $selectedBankName, or no to cancel.")
+            }
+        }
+        return true
+    }
     private fun finishCommand(response: String) {
         stopDeviceSpeechRecognition()
         updateNotification(response)
