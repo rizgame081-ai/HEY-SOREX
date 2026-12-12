@@ -94,13 +94,6 @@ class WakeWordService : Service() {
     private var callStateListener: PhoneStateListener? = null
     private var callStartTimeout: Runnable? = null
     private var pendingCall: Pair<String, String>? = null
-    private var transferStep = 0
-    private var selectedBankName = ""
-    private var selectedBankIntent: Intent? = null
-    private var transferRecipient = ""
-    private var transferAccount = ""
-    private var transferBank = ""
-    private var transferAmount = ""
 
     private fun startCallStateMonitoring() {
         if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
@@ -481,9 +474,9 @@ class WakeWordService : Service() {
                 diagnosticHandler.removeCallbacks(diagnosticRunnable)
                 detector?.release()
                 detector = null
-                updateNotification("HEY SOREX detected. Opening your default assistant...")
+                updateNotification("HEY SOREX detected. Listening for your command...")
                 speakAcknowledgement {
-                    if (handlingCommand) launchDefaultAssistant()
+                    if (handlingCommand) startDeviceSpeechRecognition()
                 }
             }
         }
@@ -493,25 +486,6 @@ class WakeWordService : Service() {
         lastDiagnostic = null
         diagnosticHandler.removeCallbacks(diagnosticRunnable)
         diagnosticHandler.postDelayed(diagnosticRunnable, 3000L)
-    }
-
-    private fun launchDefaultAssistant() {
-        if (!handlingCommand) return
-
-        try {
-            val assistantIntent = Intent(Intent.ACTION_ASSIST).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(assistantIntent)
-            Log.i(TAG, "Requested Android default assistant handoff")
-            updateNotification("Default assistant opened. HEY SOREX wake listener paused.")
-            handlingCommand = false
-        } catch (e: Exception) {
-            Log.e(TAG, "Could not open Android default assistant", e)
-            updateNotification("Could not open default assistant. Resuming HEY SOREX.")
-            handlingCommand = false
-            startWakeWordDetector()
-        }
     }
 
     private fun startDeviceSpeechRecognition() {
@@ -800,11 +774,7 @@ class WakeWordService : Service() {
         val sensitiveCommand =
             firstNormalized.startsWith("call ") ||
             isReminderRequest(firstNormalized) ||
-            isAlarmRequest(firstNormalized) ||
-            firstNormalized.contains("transfer money") ||
-            firstNormalized.contains("send money") ||
-            firstNormalized.contains("make a transfer")
-
+            isAlarmRequest(firstNormalized)
         if (sensitiveCommand || isRecognizedNonSensitiveCommand(first)) {
             return first
         }
@@ -1085,18 +1055,6 @@ class WakeWordService : Service() {
                         }
                     }
                 }
-
-                command.contains("transfer money") ||
-                    command.contains("send money") ||
-                    command.contains("make a transfer") -> {
-                    clearTransferDraft()
-                    transferStep = 1
-                    finishCommand(
-                        "Which installed banking app should I open? Say its name, for example OPay, PalmPay, Moniepoint, GTBank or Access Bank. " +
-                        "I will only prepare the details and open the app. You must enter your PIN or OTP and approve the transfer yourself."
-                    )
-                }
-
                 command.contains("battery") || command.contains("charge") -> {
                     val battery = getSystemService(BATTERY_SERVICE) as BatteryManager
                     val level = battery.getIntProperty(
@@ -1442,95 +1400,40 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun clearTransferDraft() {
-        transferStep = 0
-        selectedBankName = ""
-        selectedBankIntent = null
-        transferRecipient = ""
-        transferAccount = ""
-        transferBank = ""
-        transferAmount = ""
-    }
 
     private fun handlePendingVoiceFlow(command: String): Boolean {
-        if (command in setOf("cancel", "cancel transfer", "stop", "no cancel")) {
-            val hadCall = pendingCall != null
-            pendingCall = null
-            val hadTransfer = transferStep != 0
-            clearTransferDraft()
-            if (hadCall || hadTransfer) {
-                finishCommand(if (hadCall) "Call cancelled." else "Transfer preparation cancelled.")
+        if (command in setOf("cancel", "stop", "no cancel")) {
+            if (pendingCall != null) {
+                pendingCall = null
+                finishCommand("Call cancelled.")
                 return true
             }
         }
-        val call = pendingCall
-        if (call != null) {
-            when (command) {
-                "yes", "yes call", "call now", "confirm" -> {
-                    pendingCall = null
-                    val callIntent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", call.second, null))
-                    launchActivityWithAssistant(callIntent, "Calling ${call.first}.", "I couldn't start the call to ${call.first}.")
-                }
-                "no", "no call", "don't call", "do not call" -> {
-                    pendingCall = null
-                    finishCommand("Call cancelled.")
-                }
-                else -> finishCommand("Please say yes to call ${call.first}, or no to cancel.")
+
+        val call = pendingCall ?: return false
+
+        when (command) {
+            "yes", "yes call", "call now", "confirm" -> {
+                pendingCall = null
+                val callIntent = Intent(
+                    Intent.ACTION_CALL,
+                    Uri.fromParts("tel", call.second, null)
+                )
+                launchActivityWithAssistant(
+                    callIntent,
+                    "Calling.",
+                    "Couldn't start the call."
+                )
             }
-            return true
-        }
-        if (transferStep == 0) return false
-        when (transferStep) {
-            1 -> {
-                val launcherIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
-                val apps = packageManager.queryIntentActivities(launcherIntent, 0)
-                val match = apps.firstOrNull { it.loadLabel(packageManager).toString().equals(command, true) }
-                    ?: apps.firstOrNull { it.loadLabel(packageManager).toString().startsWith(command, true) }
-                    ?: apps.firstOrNull { it.loadLabel(packageManager).toString().contains(command, true) }
-                val info = match?.activityInfo
-                if (info == null) {
-                    finishCommand("I couldn't find that installed app. Say its launcher name, or say cancel.")
-                } else {
-                    selectedBankName = info.loadLabel(packageManager).toString()
-                    selectedBankIntent = Intent(Intent.ACTION_MAIN).apply {
-                        addCategory(Intent.CATEGORY_LAUNCHER)
-                        setClassName(info.packageName, info.name)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    transferStep = 2
-                    finishCommand("Using $selectedBankName. Say the recipient's name.")
-                }
+            "no", "no call", "don't call", "do not call" -> {
+                pendingCall = null
+                finishCommand("Call cancelled.")
             }
-            2 -> { transferRecipient = command; transferStep = 3; finishCommand("Say the recipient's ten digit account number.") }
-            3 -> {
-                val digits = command.filter { it.isDigit() }
-                if (digits.length != 10) finishCommand("That account number must contain exactly ten digits. Say it again, or say cancel.")
-                else { transferAccount = digits; transferStep = 4; finishCommand("Say the recipient's bank name.") }
-            }
-            4 -> { transferBank = command; transferStep = 5; finishCommand("Say the amount to transfer in naira, using digits.") }
-            5 -> {
-                val amountText = command.replace(",", "").replace("₦", "").replace("naira", "").trim()
-                val amountValue = amountText.toBigDecimalOrNull()
-                val validAmount = Regex("^\\d+(?:\\.\\d{1,2})?$").matches(amountText)
-                if (!validAmount || amountValue == null || amountValue <= java.math.BigDecimal.ZERO)
-                    finishCommand("Say a valid positive amount using digits, for example 2500. Say cancel to stop.")
-                else {
-                    transferAmount = amountText; transferStep = 6
-                    finishCommand("Review: app $selectedBankName; recipient $transferRecipient; account $transferAccount; bank $transferBank; amount $transferAmount naira. Say yes to open the app or no to cancel. I will not enter credentials or approve a transfer.")
-                }
-            }
-            6 -> when (command) {
-                "yes", "yes open", "open app", "confirm" -> {
-                    val intent = selectedBankIntent; val bankName = selectedBankName; clearTransferDraft()
-                    if (intent != null) launchActivityWithAssistant(intent, "Opening $bankName. Check all transfer details yourself. Enter your PIN or OTP privately and approve only inside your banking app.", "I couldn't open $bankName.")
-                    else finishCommand("The selected banking app is unavailable. Please start again.")
-                }
-                "no", "cancel", "no open" -> { clearTransferDraft(); finishCommand("Transfer preparation cancelled. No money was sent.") }
-                else -> finishCommand("Say yes to open $selectedBankName, or no to cancel.")
-            }
+            else -> finishCommand("Say yes to call, or no to cancel.")
         }
         return true
     }
+
     private fun finishCommand(response: String) {
         stopDeviceSpeechRecognition()
         updateNotification(response)
